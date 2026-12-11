@@ -7,9 +7,9 @@ app = marimo.App(width="medium")
 @app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
-    # Native Apache Iceberg tables in Unity Catalog 0.7 — Apache Spark
+    # Native Apache Iceberg tables in Unity Catalog 0.8 — Apache Spark
     ---
-    Unity Catalog 0.7 turns its **Iceberg REST catalog** (IRC) into a full
+    Since 0.7, Unity Catalog's **Iceberg REST catalog** (IRC) is a full
     read/write catalog, on by default (`server.iceberg-table.enabled=true`).
     Iceberg clients create, commit, rename and drop **native Iceberg tables**
     through `/api/2.1/unity-catalog/iceberg`, and UC governs them like any other
@@ -37,10 +37,23 @@ def _(mo):
     6. `CREATE OR REPLACE TABLE ... AS SELECT` (staged create) and `RENAME`.
     7. An **external** Iceberg table at a `LOCATION`.
 
+    ### What 0.8 changes for this notebook
+
+    | | UC 0.7.0 | UC 0.8.0 |
+    | --- | --- | --- |
+    | Metadata tables (`t.snapshots`, `t.manifests`, `t.files`, ...) | don't resolve from Spark: UC answers `NoSuchNamespaceException` | resolve ([unitycatalog#1984](https://github.com/unitycatalog/unitycatalog/pull/1984)) |
+    | Credentials for RustFS / S3-compatible storage | one pre-minted 12-hour token for the whole bucket, `just uc=local rotate-creds` to renew | a one-hour STS session per table, narrowed to its path, minted by UC through the `rustfs_warehouse` external location |
+    | Credential refresh | the pre-minted token had no expiry, yet UC still advertised a refresh endpoint, so Iceberg failed with `Invalid S3 Credentials` unless the playground turned refresh off | the session's expiry (`s3.session-token-expires-at-ms`) comes with it, and Iceberg refreshes as designed |
+    | S3 endpoint | client-side only (`s3.endpoint`, path style) | vended with the credentials from the external location |
+    | Commit whose update Iceberg rejects (e.g. a reused sequence number) | 500, so the client neither retries nor cleans up | 409 (refresh and retry) or 400 |
+    | Unregister a managed table (keep its files) | not offered | `POST .../tables/{table}/unregister` |
+
     > **Prerequisites.** Run this from the **`marimo-iceberg`** service
     > (`just uc=local start`, then open the `:2719` URL). Iceberg ships
     > `iceberg-spark-runtime` only for **Spark 4.0 / 4.1**, so this image runs
-    > Spark 4.1 with Iceberg 1.11, the combination UC 0.7 is tested against.
+    > Spark 4.1 with Iceberg 1.11, the Iceberg release UC 0.8 builds against.
+    > With `UC_AUTHORIZATION=enable`, set `UC_TOKEN` (see
+    > `docs/uc/authentication.md`); every IRC call then needs it.
     """)
     return
 
@@ -125,9 +138,16 @@ def _(mo):
     On startup the client calls `GET /v1/config?warehouse=unity`. UC answers with
     a `prefix` override (`catalogs/unity`), so every later call goes to
     `/v1/catalogs/unity/...`, plus the list of `endpoints` this server supports.
-    In 0.7 that list covers namespace create/drop/properties, table
-    create/commit/drop/rename, and a per-table **`/credentials`** endpoint that
-    lets long-running clients renew the storage credentials UC vends.
+    That list covers namespace create/drop/properties, table
+    create/commit/drop/rename (all since 0.7), and a per-table
+    **`/credentials`** endpoint that lets long-running clients renew the storage
+    credentials UC vends. 0.8 adds **`/unregister`**, which removes a managed
+    table from the catalog but keeps its data and metadata files.
+
+    The S3 endpoint and path-style lines are a fallback for a UC that vends
+    none (`iceberg_common` sets them from `S3_ENDPOINT_URL`). Since 0.8, UC
+    vends the external location's `s3.endpoint`, `s3.path-style-access` and
+    `client.region` with every table's credentials, and the table's config wins.
     """)
     return
 
@@ -146,9 +166,9 @@ def _(mo):
 
     `CREATE NAMESPACE` becomes `POST /v1/catalogs/unity/namespaces`, which creates
     the UC schema `unity.iceberg_spark`. `ALTER NAMESPACE ... SET DBPROPERTIES`
-    uses the namespace-properties endpoint that is new in 0.7. Iceberg
-    namespace properties, including Spark's `comment` and `owner`, are stored
-    as UC schema properties.
+    uses the namespace-properties endpoint (since 0.7). Iceberg namespace
+    properties, including Spark's `comment` and `owner`, are stored as UC
+    schema properties.
     """)
     return
 
@@ -160,7 +180,7 @@ def _(FQ_SCHEMA, spark: "SparkSession"):
     COMMENT 'Native Iceberg tables written by Spark'
     WITH DBPROPERTIES ('owner_team' = 'devrel')
     """)
-    spark.sql(f"ALTER NAMESPACE {FQ_SCHEMA} SET DBPROPERTIES ('purpose' = 'uc-0.7-reference')")
+    spark.sql(f"ALTER NAMESPACE {FQ_SCHEMA} SET DBPROPERTIES ('purpose' = 'uc-0.8-reference')")
     namespace_ready = FQ_SCHEMA
     return (namespace_ready,)
 
@@ -183,8 +203,10 @@ def _(mo):
 
     No `LOCATION`, so this is a **managed** table: UC allocates its storage under
     the managed root (`s3://uc-warehouse/__unitystorage/...` in the local RustFS
-    stack), writes the first `metadata.json` itself, and vends credentials scoped
-    to that path.
+    stack) and writes the first `metadata.json` itself. Both go through the
+    `rustfs_warehouse` external location that covers the bucket: for every
+    `loadTable`, UC calls STS `AssumeRole` on RustFS and vends a one-hour session
+    whose policy only reaches this table's path.
 
     The table uses Iceberg **hidden partitioning**: `days(adopted_at)` is derived
     from the timestamp, so queries filter on `adopted_at` and never reference a
@@ -243,7 +265,8 @@ def _(mo):
 
     The adoptions are appended in two batches with `DataFrameWriterV2`. Each
     write is one Iceberg commit (one snapshot), sent to UC as
-    `POST /v1/catalogs/unity/namespaces/iceberg_spark/tables/adoptions`.
+    `POST /v1/catalogs/unity/namespaces/iceberg_spark/tables/adoptions`. Spark
+    writes the data files to RustFS with the table's vended session.
     """)
     return
 
@@ -284,7 +307,10 @@ def _(mo):
     The Iceberg SQL extensions (`IcebergSparkSessionExtensions`) add row-level
     DML. Every statement is one atomic commit through UC's Iceberg REST catalog.
     Concurrent writers are resolved with Iceberg's optimistic `requirements`
-    checks on the commit.
+    checks on the commit: a stale requirement answers `409 Conflict`, and the
+    client refreshes the table and retries. Since 0.8 an update that Iceberg's
+    metadata builder rejects answers `409` (retryable) or `400` too, instead of
+    a `500` the client can only treat as an unknown commit state.
     """)
     return
 
@@ -337,15 +363,15 @@ def _(mo):
     which data files hold each row. Spark wrote those files to RustFS with the
     credentials UC vended.
 
-    > **UC 0.7.0:** Iceberg *metadata tables* (`adoptions.snapshots`,
-    > `.manifests`, `.files`, ...) don't resolve from Spark. Iceberg clients
-    > first try `loadTable(namespace=iceberg_spark.adoptions, table=snapshots)`
-    > and fall back to the metadata table only on `NoSuchTableException`. UC
-    > 0.7.0 answers `NoSuchNamespaceException` instead. The fix
-    > ([unitycatalog#1984](https://github.com/unitycatalog/unitycatalog/pull/1984))
-    > ships in UC 0.8. `ancestors_of` and the metadata columns below work on
-    > both; the metadata-table cells after them print a note on 0.7.0.
-    > PyIceberg's `table.inspect` is unaffected (see the PyIceberg notebook).
+    > **Fixed in UC 0.8:** Iceberg *metadata tables* (`adoptions.snapshots`,
+    > `.manifests`, `.files`, ...) resolve from Spark. Iceberg clients first try
+    > `loadTable(namespace=iceberg_spark.adoptions, table=snapshots)` and fall
+    > back to the metadata table only on `NoSuchTableException`; UC 0.7.0
+    > answered `NoSuchNamespaceException`, so they didn't resolve
+    > ([unitycatalog#1984](https://github.com/unitycatalog/unitycatalog/pull/1984)).
+    > `ancestors_of` and the metadata columns below work on both. Pointed at a
+    > remote 0.7.0 server, the metadata-table cells after them print a note
+    > instead of failing. PyIceberg's `table.inspect` was never affected.
     """)
     return
 
@@ -392,7 +418,7 @@ def _(mo):
     mo.md(r"""
     ### Metadata tables: `.snapshots` and `.manifests`
 
-    From UC 0.8 the same history is queryable as tables, by appending the
+    Since UC 0.8 the same history is queryable as tables, by appending the
     metadata table name to the table name.
 
     - `adoptions.snapshots` lists every snapshot still in the table metadata,
@@ -560,9 +586,12 @@ def _(mo):
     removes only the catalog entry; the files stay where you put them.
 
     Here the location is a prefix in the same bucket that backs the managed
-    root (derived from the managed table's `storage_location`). With
-    `server.authorization=enable`, creating it also requires privileges on a
-    matching UC **external location**.
+    root (derived from the managed table's `storage_location`). Since 0.8 a
+    path UC vends credentials for must be covered by an **external location**:
+    `storage-init` registers `rustfs_warehouse` for the whole bucket, so UC
+    mints this table's sessions through it just like the managed table's. With
+    `server.authorization=enable`, creating the table also needs `CREATE
+    EXTERNAL TABLE` on that external location (the admin owns it).
     """)
     return
 
@@ -631,7 +660,10 @@ def _(mo):
       transaction, queues a storage-cleanup task. A background worker deletes
       the data after `server.storage-cleanup.initial-delay`. The default is
       `P7D`; the playground sets `PT5M`. This delay is not an undrop window.
-      Until cleanup finishes, the path is protected from reuse.
+      Until cleanup finishes, the path is protected from reuse. The worker
+      handles one queued task per `poll-interval` (`PT1M`), so a batch of
+      drops drains over a few minutes. To remove a managed table but keep its
+      files, unregister it instead (new in 0.8).
     - **External**: `DROP TABLE` removes only the catalog entry. Files under the
       `LOCATION` are left untouched.
 

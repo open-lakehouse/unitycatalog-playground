@@ -3,15 +3,17 @@
 # WITHOUT an external identity provider.
 #
 # The bundled local UC (server.authorization=enable) accepts any JWT that is:
-#   - signed with the server's internal RSA key (uc_conf/private_key.der),
-#   - issued by "internal" with the matching key id (uc_conf/key_id.txt), and
+#   - signed RS512 with the server's internal RSA key (uc_conf/private_key.der),
+#   - issued by "internal", and
 #   - whose `sub` is the email of an ENABLED user in the UC database.
 # That's exactly what UC's own AuthDecorator validates, so a locally-minted token
 # is indistinguishable from one obtained via OIDC token-exchange. See
-# docs/uc/getting-started.md for the walkthrough.
+# docs/uc/getting-started.md for the walkthrough. (UC 0.7 also wrote
+# uc_conf/key_id.txt; when it exists its id goes in the `kid` header. 0.8 no
+# longer writes it and doesn't check `kid` for internal tokens.)
 #
-# The signing key + admin token live in the `uc_conf` Docker volume; this script
-# reads them out of the running `unitycatalog` container.
+# The signing key lives in the `uc_conf` Docker volume; this script reads it out
+# of the running `unitycatalog` container.
 #
 # Usage:
 #   scripts/mint-user-token.sh <email>
@@ -40,10 +42,9 @@ uc_require_container
 # Pull the signing material out of the container into a private temp dir.
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
-uc_cat_conf private_key.der > "$WORK/private_key.der"
-KEY_ID="$(uc_cat_conf key_id.txt | tr -d '[:space:]')"
-[[ -s "$WORK/private_key.der" ]] || { echo "ERROR: could not read private_key.der (is auth enabled?)" >&2; exit 1; }
-[[ -n "$KEY_ID" ]] || { echo "ERROR: could not read key_id.txt (is auth enabled?)" >&2; exit 1; }
+uc_cat_conf private_key.der > "$WORK/private_key.der" 2>/dev/null || true
+KEY_ID="$(uc_cat_conf key_id.txt 2>/dev/null | tr -d '[:space:]' || true)"
+[[ -s "$WORK/private_key.der" ]] || { echo "ERROR: could not read private_key.der from the $UC_CONTAINER container" >&2; exit 1; }
 
 # Best-effort existence check so we can warn early (the token only authenticates
 # for an ENABLED user). Non-fatal: bootstrap mints right after creating users.
@@ -70,7 +71,7 @@ JTI="$(uuidgen | tr 'A-Z' 'a-z')"
 
 b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
 
-HEADER_JSON="$(jq -cn --arg kid "$KEY_ID" '{kid: $kid, alg: "RS512", typ: "JWT"}')"
+HEADER_JSON="$(jq -cn --arg kid "$KEY_ID" '{alg: "RS512", typ: "JWT"} + (if $kid == "" then {} else {kid: $kid} end)')"
 PAYLOAD_JSON="$(jq -cn \
   --arg sub "$EMAIL" \
   --arg email "$EMAIL" \
@@ -88,7 +89,7 @@ TOKEN="$SIGNING_INPUT.$SIGNATURE"
   echo "  iss : internal"
   echo "  sub : $EMAIL"
   echo "  exp : $EXP ($EXP_DAYS days)"
-  echo "  kid : $KEY_ID"
+  echo "  kid : ${KEY_ID:-(none: UC 0.8+ does not check it)}"
 } >&2
 
 printf '%s\n' "$TOKEN"

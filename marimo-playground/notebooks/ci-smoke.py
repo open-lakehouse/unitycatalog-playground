@@ -6,38 +6,13 @@ app = marimo.App(width="medium")
 
 @app.cell
 def _():
-    import json
     import uuid
-    from urllib.error import HTTPError
-    from urllib.request import Request, urlopen
 
     import common
     from pyspark.sql.types import LongType, StringType, StructField, StructType
 
-    catalog = "ci"
-    catalogs_url = (
-        f"{common.unity_catalog_server_url()}"
-        "/api/2.1/unity-catalog/catalogs"
-    )
-    create_catalog = Request(
-        catalogs_url,
-        data=json.dumps(
-            {
-                "name": catalog,
-                "comment": "Catalog created by the CI smoke notebook",
-            }
-        ).encode(),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-
-    try:
-        with urlopen(create_catalog, timeout=30):
-            pass
-    except HTTPError as exc:
-        if exc.code != 409:
-            raise
-        exc.close()
+    # Idempotent (GET first), and sends UC_TOKEN when auth is enabled.
+    catalog = common.ensure_catalog("ci", comment="Catalog created by the CI smoke notebooks")
 
     spark = common.initialize(
         app_name="UnityCatalogPlaygroundCISmoke",

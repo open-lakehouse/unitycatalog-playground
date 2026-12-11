@@ -34,8 +34,16 @@ too.
 
 Credential vending follows the same rules. To get read credentials for a table,
 a user needs `USE CATALOG` on its catalog, `USE SCHEMA` on its schema, and
-`SELECT` on the table (or ownership). Write credentials need `SELECT` and
-`MODIFY`, or ownership.
+`SELECT` on the table (or ownership at each level). Write credentials need
+`SELECT` and `MODIFY`, or ownership. Since UC 0.8 nothing else stands in for
+these: being the metastore admin, owning the parent catalog, or holding `MODIFY`
+alone doesn't get you a table's credentials. An Iceberg `loadTable` by a caller
+without read access returns the metadata but no credentials.
+
+What UC vends is narrow, too. On the bundled stack (UC 0.8), UC calls STS
+`AssumeRole` on RustFS for each request and hands back a one-hour session whose
+policy only reaches that table's path, read-only unless write access was
+granted and asked for.
 
 ```mermaid
 sequenceDiagram
@@ -45,8 +53,10 @@ sequenceDiagram
   N->>UC: request + Authorization: Bearer token
   UC->>UC: authenticate (signature, issuer, enabled user)
   UC->>UC: authorize (grants on catalog / schema / table)
-  UC-->>N: table metadata + temporary S3 credentials
-  N->>S3: read / write data files with the vended credentials
+  UC->>S3: STS AssumeRole, session policy = this table's path
+  S3-->>UC: one-hour session
+  UC-->>N: table metadata + the session (+ endpoint, region, path style)
+  N->>S3: read / write data files with the vended session
 ```
 
 ### Why practice it locally
@@ -69,7 +79,8 @@ managed Unity Catalog and to UC OSS behind a real identity provider.
 
 **Tokens.** UC issues its own JWTs: issuer `internal`, signed RS512 with a
 private key UC generates on first start and keeps in the `uc_conf` volume
-(`private_key.der`, `key_id.txt`). A request is authenticated when its token is
+(`private_key.der` and `public_key.der`; UC 0.7 also wrote `key_id.txt`, which
+0.8 neither writes nor checks). A request is authenticated when its token is
 signed by that key and the token's subject (`sub`) is an **enabled** user in
 UC's user table.
 
@@ -81,10 +92,14 @@ identity provider, so `just uc=local token-for <email>` signs the token directly
 with the server's key. UC can't tell the difference: it's the same token the
 exchange would have returned.
 
-**The admin.** On every start UC writes `token.txt`, a service token for the
-built-in `admin` user with no expiry. The first time UC starts with auth
-enabled, it creates `admin` and makes it the metastore **owner**, the one
-identity that can do everything.
+**The admin.** On start UC creates the built-in `admin` user if it's missing
+and makes it the metastore **owner**. Its service token has no expiry. UC 0.7
+wrote that token to `token.txt` on every start; 0.8 deletes the file and signs
+one on demand instead (`bin/uc-admin-token`, which `just uc=local token` runs
+in the container). The admin creates catalogs, users and grants, and can grant
+on any object. It is not a superuser over data, though: like everyone else it
+needs ownership or grants to read a table, and it gets a 403 dropping a table
+that another user owns in a catalog it doesn't own.
 
 **Grants.** Privileges are stored in Postgres (the `casbin_rule` table) and
 follow the catalog → schema → table hierarchy, so a grant on a schema also
@@ -106,8 +121,9 @@ If the stack is stopped, it only saves the setting, and the next
 
 **Why it matters:** UC only reads its config at startup, and `rustfs-init`
 rewrites that config on every `up`. Editing `server.properties` by hand doesn't
-stick; saving the mode to `.env` keeps it the same across `up`, `restart`, and
-`rotate-creds`.
+stick; saving the mode to `.env` keeps it the same across `up` and `restart`.
+When it turns auth on, it reminds you that objects created with auth off need
+`claim-unowned` (below) and that the notebooks need `UC_TOKEN`.
 
 ### `just uc=local demo-noauth` and `just uc=local demo-auth`
 
@@ -121,12 +137,14 @@ they also work when switching an already-running stack between modes.
 
 ### `just uc=local token`
 
-Prints the admin token: the built-in `admin` user, metastore owner, no expiry.
+Prints an admin token: the built-in `admin` user, metastore owner, no expiry.
+Each call signs a fresh one (UC 0.8's `bin/uc-admin-token`); they all stay valid
+until the signing key changes.
 
 **Why it matters:** it's the bootstrap key. Creating users and granting
 privileges needs it, and `bootstrap-users` and `grant` use it for you. Treat it
-like a root password: it bypasses every grant, so it's the wrong token for
-checking whether your code works for an ordinary user.
+like a root password: it can grant itself (or anyone) access to anything, so
+it's the wrong token for checking whether your code works for an ordinary user.
 
 ### `just uc=local token-for <email>`
 
@@ -174,13 +192,34 @@ just uc=local grant revoke -t schema  -n demo.workshop -p robert@uc-demos.dev -P
 running. Grants and revokes take effect right away, with no restart, so you can
 watch a 403 turn into a successful read and back again.
 
+Since 0.8, UC rejects a grant on the wrong object type (`USE CATALOG` on a
+schema, say) with `INVALID_ARGUMENT`, even with auth off, and adds the
+`BROWSE`, `MANAGE`, `READ METADATA`, `WRITE VOLUME` and `CREATE MODEL VERSION`
+privileges.
+
+### `just uc=local claim-unowned`
+
+Makes `admin` the owner of every storage credential, external location,
+catalog, schema, table (including views and metric views), volume and
+registered model that has no owner. Idempotent; owned objects are left alone.
+If a listing or an ownership change fails, it reports the error, finishes the
+rest and exits 1, so run it again once the cause is fixed.
+
+**Why it matters:** objects created while auth was off have no owner and no
+grants, so once auth is on even the admin can't read or write their data: UC
+answers metadata requests but won't vend credentials (see
+[Things to know](#things-to-know)). UC 0.8 lets the metastore owner transfer
+ownership, so one command makes a stack you built with auth off usable with
+auth on. Grant other users access afterwards with `grant`.
+
 ## Using a token from the notebooks
 
 The notebooks read the token from `UC_TOKEN`:
 
 - **For the whole stack:** put a token in `.env` as `UC_TOKEN=...` and run
-  `just uc=local restart`. Both marimo containers pick it up, including the
-  Iceberg notebooks and their UC REST calls.
+  `just uc=local up-detached`; compose recreates both marimo containers with
+  it, so the Delta and Iceberg notebooks and their UC REST calls (catalog
+  creation included) all send it.
 - **For one Spark session:** pass it to `common.initialize`:
 
   ```python
@@ -197,9 +236,11 @@ cell with the new token.
 
 - **Objects created with auth off have no owner.** While auth is disabled, UC
   records neither owners nor the catalog → schema → table links. Those objects
-  don't inherit anything later, so even the admin needs explicit grants on them
-  once auth is on. Prefer the `demo` catalog that `bootstrap-users` creates, or
-  recreate older objects with auth enabled.
+  don't inherit anything later. Once auth is on, the admin can still list and
+  describe them, but UC refuses to vend their credentials (Delta: 403; Iceberg:
+  metadata only). Run `just uc=local claim-unowned` to make admin their owner,
+  then grant others what they need. The `demo` catalog that `bootstrap-users`
+  creates is fine as it is: it's created with auth on.
 - **Wiping volumes resets identity.** The signing key lives in the `uc_conf`
   volume and the users and grants in `uc_postgres_data`. `just down` and
   `just restart` keep both. `just down-volumes` and `just clean` delete them, so
@@ -215,7 +256,9 @@ cell with the new token.
   (`rustfsadmin`) if you ever do.
 - **Restart Spark after switching modes.** A Spark session started without a
   token fails every catalog call once auth is on. Restart the kernel and pass a
-  token.
+  token. A stale token fails the same way: a token in `.env` from an earlier
+  stack (expired, or signed by a key that `down-volumes` replaced) is ignored
+  while auth is off and rejected with `401 Invalid access token` once it's on.
 
 ## Troubleshooting
 
@@ -225,18 +268,24 @@ cell with the new token.
   was regenerated, so older tokens no longer verify. Mint fresh ones.
 - **403 / `PERMISSION_DENIED`:** UC knows who you are, but you lack a privilege.
   Reading a table needs `USE CATALOG` + `USE SCHEMA` + `SELECT`. Grant what's
-  missing with `just uc=local grant ...`.
+  missing with `just uc=local grant ...`. If even the admin gets 403 on a table's
+  data, the table was created with auth off: `just uc=local claim-unowned`.
+- **An Iceberg table loads but reads fail with no credentials:** since 0.8,
+  `loadTable` returns metadata to callers that may see it, and adds credentials
+  only for callers with read access. Grant `SELECT` (plus the usage grants).
 - **`User not allowed: <email>`:** the token is valid but the user doesn't exist
   or is disabled. Run `just uc=local bootstrap-users`, or create the user first.
-- **A Spark write without `MODIFY` hangs:** in testing, an `INSERT` into a
-  catalog-managed Delta table by a read-only user (`lisa`) didn't fail; it was
-  still waiting after three minutes. Reads by the same user work. Interrupt the
-  cell (or restart the kernel) and grant `MODIFY` if the write is intended.
+- **A Spark write without `MODIFY` fails with `S3Exception: Access Denied
+  (403)`:** UC vends a read-only session to a user who has `SELECT` but not
+  `MODIFY`, so RustFS refuses the write, within seconds, before anything is
+  committed. Grant `MODIFY` if the write is intended. (On UC 0.7 with its
+  bucket-wide token, the same `INSERT` by `lisa` hung for minutes instead.)
 
 ## Further reading
 
 - [getting-started.md](getting-started.md): step-by-step walkthrough of both modes.
-- [Unity Catalog authentication docs](https://github.com/unitycatalog/unitycatalog/blob/v0.7.0/docs/server/auth.md):
-  identity providers, token exchange, and `allowed-issuers` / `audiences`.
+- [Unity Catalog authentication docs](https://github.com/unitycatalog/unitycatalog/blob/v0.8.0/docs/server/auth.md):
+  identity providers, token exchange, `allowed-issuers` / `audiences`, the 0.8
+  privilege checks, ownership transfer, and OPA.
 - [AGENTS.md](../../AGENTS.md): how the RustFS credential vending and `uc_conf`
   rendering work.

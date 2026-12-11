@@ -4,8 +4,8 @@
 # Wraps the Grants REST API (PATCH /api/2.1/unity-catalog/permissions/{type}/{name}).
 # Privileges may be written with spaces ("USE CATALOG") or underscores
 # (USE_CATALOG) — the latter avoids shell/just quoting headaches. Matching is
-# case-insensitive. The admin bearer token is read from the running unitycatalog
-# container (uc_conf/token.txt) when auth is enabled.
+# case-insensitive. The admin bearer token comes from the running unitycatalog
+# container (bin/uc-admin-token on UC 0.8+, uc_conf/token.txt before).
 #
 # Usage:
 #   scripts/grant.sh <grant|revoke> -t <type> -n <name> -p <principal> -P <privilege>
@@ -18,12 +18,15 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$HERE/_uc_lib.sh"
 
 # --- enum values (mirror io.unitycatalog.client.model.{Privilege,SecurableType}) ---
+# The last line is new in UC 0.8 (BROWSE: discover objects without usage grants;
+# MANAGE: manage grants and ownership of an object; READ METADATA: metadata only).
 PRIVILEGES=(
   "CREATE CATALOG" "USE CATALOG" "CREATE SCHEMA" "USE SCHEMA" "CREATE TABLE"
   "SELECT" "MODIFY" "CREATE FUNCTION" "EXECUTE" "CREATE VOLUME" "READ VOLUME"
   "CREATE MODEL" "CREATE EXTERNAL LOCATION" "READ FILES" "WRITE FILES"
   "CREATE EXTERNAL TABLE" "CREATE EXTERNAL VOLUME" "CREATE MANAGED STORAGE"
   "CREATE STORAGE CREDENTIAL"
+  "BROWSE" "MANAGE" "WRITE VOLUME" "CREATE MODEL VERSION" "READ METADATA"
 )
 SECURABLE_TYPES=(
   metastore catalog schema table function volume registered_model

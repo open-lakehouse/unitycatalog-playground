@@ -19,8 +19,10 @@ catalog server.
 - **PostgreSQL** for persistent Unity Catalog metadata
 - **RustFS** for local S3-compatible managed-table storage and credential vending
 - **marimo notebooks** with runnable Unity Catalog and Delta Lake examples
-- **Native Apache Iceberg tables** through Unity Catalog 0.7's Iceberg REST
+- **Native Apache Iceberg tables** through Unity Catalog's Iceberg REST
   catalog, from Spark 4.1 and PyIceberg
+- **Unity Catalog 0.8.0**, the official release, minting a short-lived RustFS
+  STS session for every table it vends credentials for
 - **Local and remote modes** for using the bundled catalog or another UC server
 
 This project complements the
@@ -216,17 +218,19 @@ just net   # docker network create uc-shared (no-op if it already exists)
 
 `marimo-iceberg` (port 2719) serves the native Iceberg notebooks in
 `marimo-playground/notebooks/iceberg/`; see
-[Native Apache Iceberg with Unity Catalog 0.7](#native-apache-iceberg-with-unity-catalog-07).
+[Native Apache Iceberg with Unity Catalog](#native-apache-iceberg-with-unity-catalog).
 
 Open the marimo URL printed by `just ... start`, select a notebook, and run its
 cells in order. Markdown cells provide context and do not need to be executed.
 
-## Native Apache Iceberg with Unity Catalog 0.7
+## Native Apache Iceberg with Unity Catalog
 
-Unity Catalog 0.7 can create and manage Iceberg tables itself, through its
-Iceberg REST catalog (IRC) at `/api/2.1/unity-catalog/iceberg`. Any IRC client can
-connect: set `warehouse` to the UC catalog name. Namespaces are UC schemas, and
-UC vends short-lived S3 credentials per table.
+Since 0.7, Unity Catalog can create and manage Iceberg tables itself, through
+its Iceberg REST catalog (IRC) at `/api/2.1/unity-catalog/iceberg`. Any IRC
+client can connect: set `warehouse` to the UC catalog name. Namespaces are UC
+schemas, and UC vends short-lived S3 credentials per table. On 0.8 those
+credentials come with their expiry (so clients refresh them) and the storage
+endpoint, and Iceberg metadata tables such as `t.snapshots` resolve from Spark.
 
 A second notebook service, `marimo-iceberg`, runs these notebooks on
 **Spark 4.1.3 + Iceberg 1.11 + PyIceberg 0.12**. Apache Iceberg doesn't publish
@@ -255,16 +259,16 @@ in this playground's config, 7 days upstream). It never deletes **external**
 table files.
 
 > [!NOTE]
-> `uc=local` runs the
-> [`newfrontdocker/unitycatalog:v0.8.0-SNAPSHOT`](https://hub.docker.com/r/newfrontdocker/unitycatalog/tags?name=v0.8.0-SNAPSHOT)
-> pre-release build by default. It's a moving tag: `just uc=local pull` fetches
-> the latest build. Set `UC_IMAGE` in `.env` to run another build, such as the
-> official
-> [`unitycatalog/unitycatalog:v0.7.0`](https://hub.docker.com/r/unitycatalog/unitycatalog/tags?name=v0.7.0)
-> release pinned by digest (the exact value is in `.env.example`). A newer
-> server upgrades an existing `uc_postgres_data` volume in place, so run
-> `just uc=local down-volumes` before comparing builds. If you are reusing a
-> Postgres volume created by UC 0.6, run `just uc=local db-upgrade` once.
+> `uc=local` runs the official
+> [`unitycatalog/unitycatalog:v0.8.0`](https://hub.docker.com/r/unitycatalog/unitycatalog/tags?name=v0.8.0)
+> release, pinned by digest, with the `unitycatalog-spark` 0.8.0 connector. Set
+> `UC_IMAGE` in `.env` to run another 0.8+ build (a moving tag such as a
+> `-SNAPSHOT` needs `just uc=local pull`). Builds before 0.8.0 don't work with
+> this stack. Since 0.8 a one-shot `upgrade-schema` service migrates the
+> Postgres schema (Flyway) before UC starts: an existing `uc_postgres_data`
+> volume from UC 0.7 is adopted and upgraded in place, and there is no way back
+> to an older build afterwards, so run `just uc=local down-volumes` before
+> comparing builds.
 
 ## How the local stack works
 
@@ -288,14 +292,24 @@ Catalog metadata lives in the Docker volume `uc_postgres_data` and **survives**
 
 Managed table **data** lives in [RustFS](https://rustfs.com), an S3-compatible
 object store, rather than a local file path — so the local stack behaves like a
-cloud UC on real object storage (`storage-root.tables=s3://uc-warehouse`). A
-one-shot `rustfs-init` service creates the bucket, mints a short-lived STS
-credential from RustFS, and renders it into the UC server config so UC can vend
-it to Spark. (This UC build has no custom-S3-endpoint support yet, so the STS
-token is minted from RustFS rather than assumed by UC directly — see
-[`etc/rustfs/bootstrap.sh`](etc/rustfs/bootstrap.sh). UC's own S3 calls, such as
-writing Iceberg metadata and cleaning up dropped tables, reach RustFS through
-the AWS SDK's `AWS_ENDPOINT_URL_S3` environment variable.)
+cloud UC on real object storage (`storage-root.tables=s3://uc-warehouse`).
+Unity Catalog 0.8 reaches S3-compatible storage itself:
+
+1. a one-shot `rustfs-init` service creates the bucket and renders the UC
+   server config ([`etc/rustfs/bootstrap.sh`](etc/rustfs/bootstrap.sh));
+2. once UC is up, `storage-init` registers RustFS's keys as an
+   `s3_compatible_access_key` **storage credential** (with a role ARN and
+   RustFS's STS endpoint) and the bucket as an **external location** on
+   `http://rustfs:9000`, path-style
+   ([`etc/unitycatalog/storage-init.sh`](etc/unitycatalog/storage-init.sh));
+3. for every table a client opens, UC calls STS `AssumeRole` on RustFS and vends
+   a **one-hour session narrowed to that table's path**, together with the
+   endpoint, region and path style. The Spark connector, Iceberg and PyIceberg
+   apply all of it and renew the session as needed.
+
+The notebooks never see the RustFS keys, a vended session can't read other
+tables, and there's nothing to rotate. UC uses the same credential for its own
+S3 calls, such as writing Iceberg metadata and cleaning up dropped tables.
 
 ```bash
 just uc=local start
@@ -306,18 +320,15 @@ Open <http://localhost:9001> and log in with `RUSTFS_ACCESS_KEY` and
 `RUSTFS_SECRET_KEY` (both default to `rustfsadmin`) to browse the objects your
 notebooks write.
 
-The vended STS credential **expires** (default 12h). If managed-table reads or
-writes start failing with credential errors, refresh it — the bucket and its
-data are left untouched:
-
-```bash
-just uc=local rotate-creds  # re-mint the STS credential + restart UC
-```
+Before 0.8, UC had no custom S3 endpoint support, so `rustfs-init` minted one
+12-hour token for the whole bucket into the server config and
+`just uc=local rotate-creds` renewed it; both are gone.
 
 Object data lives in the `rustfs_data` volume (wiped by
 `just uc=local clean` or `just uc=local down-volumes`). Tune the bucket,
-credentials, region, and STS lifetime with `RUSTFS_*`, `UC_STORAGE_BUCKET`,
-`S3_REGION`, and `STS_DURATION_SECONDS` in `.env`.
+credentials, region, and ports with `RUSTFS_*`, `UC_STORAGE_BUCKET`,
+`S3_REGION`, and `RUSTFS_API_PORT` / `RUSTFS_CONSOLE_PORT` in `.env` (`UC_PORT`
+moves UC off 8080).
 
 ## Authentication (optional)
 
@@ -331,6 +342,13 @@ just uc=local token-for lisa@uc-demos.dev       # mint a token for a demo user
 just uc=local grant grant -t schema -n demo.workshop -p robert@uc-demos.dev -P SELECT
 just uc=local auth=disable set-auth             # switch back to open mode (restarts UC)
 ```
+
+To run the notebooks with auth on, put a token in `.env` as `UC_TOKEN=...`
+(`just uc=local token` for the admin) and run `just uc=local up-detached`; all
+of them run as the admin on UC 0.8.0. A stack you built with auth off needs one
+more step after `just uc=local auth=enable set-auth`: its objects have no owner,
+so not even the admin can read their data until
+`just uc=local claim-unowned` makes admin their owner.
 
 [`docs/uc/authentication.md`](docs/uc/authentication.md) explains why auth matters,
 how tokens and grants work here, and what each recipe does.
@@ -393,14 +411,19 @@ Give Docker Desktop at least 4 GB of memory for Spark. You can also lower or
 raise `SPARK_DRIVER_MEMORY` and `SPARK_DRIVER_CORES` in `.env`, then restart the
 marimo container and notebook kernel.
 
-### Managed-table operations fail after several hours
+### `403 Access Denied` from S3 on a managed table
 
-The local RustFS STS credential expires after 12 hours by default. Refresh it
-without deleting the bucket or its data:
+Since 0.8, UC vends a session that reaches only the table it was issued for,
+read-only unless the caller has `MODIFY`. A 403 from RustFS means the client
+tried something outside that: with auth on, usually a write by a user who can
+only read. Sessions renew themselves, so this is no longer the 12-hour token
+expiring (`rotate-creds` is gone).
 
-```bash
-just uc=local rotate-creds
-```
+### Ports 8080 / 5432 / 9000 / 9001 already allocated
+
+Another local stack (often another Unity Catalog) holds them. Set `UC_PORT`,
+`POSTGRES_PORT`, `RUSTFS_API_PORT` and `RUSTFS_CONSOLE_PORT` in `.env`; the
+recipes and scripts follow the published UC port.
 
 ## Shared Sanctuary Data — Python Helpers
 

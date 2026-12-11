@@ -1,9 +1,12 @@
 # Getting started
 
 This playground runs a self-contained Unity Catalog (UC) lakehouse locally:
-marimo + Spark talking to a bundled UC server whose managed-table data lives in
-[RustFS](https://rustfs.com/) (an S3-compatible object store). It runs in **two
-modes**, and this guide walks through both:
+marimo + Spark talking to a bundled UC 0.8.0 server whose managed-table data
+lives in [RustFS](https://rustfs.com/) (an S3-compatible object store). UC
+reaches RustFS through an `s3_compatible_access_key` storage credential and an
+external location, and for every table it calls RustFS's STS to mint a
+one-hour session narrowed to that table. It runs in **two modes**, and this
+guide walks through both:
 
 - **No auth** — the open quickstart. No tokens, anyone can do anything. Fastest
   way to kick the tires.
@@ -21,8 +24,9 @@ the stack (RustFS credential vending, Postgres metadata, proxies), see
 flowchart LR
   you["you / marimo notebook"] -->|"UC_TOKEN (auth mode only)"| uc["unitycatalog server"]
   uc --- pg["Postgres (metadata + casbin RBAC)"]
-  uc -->|"vends S3 creds"| you
-  you -->|"s3a read/write"| rustfs["RustFS s3://uc-warehouse"]
+  uc -->|"STS AssumeRole per table"| rustfs["RustFS s3://uc-warehouse"]
+  uc -->|"vends the table's session"| you
+  you -->|"S3 read/write"| rustfs
 ```
 
 ## Prerequisites
@@ -54,7 +58,10 @@ curl -s -o /dev/null -w '%{http_code}\n' \
 ```
 
 Tear down / switch later with `just uc=local down` (keeps data) or flip auth on
-in place with `just uc=local auth=enable set-auth`.
+in place with `just uc=local auth=enable set-auth`. Objects you create in this
+mode have no owner, so after flipping auth on, run `just uc=local claim-unowned`
+to make admin their owner (see
+[authentication.md](authentication.md#things-to-know)).
 
 ---
 
@@ -78,7 +85,7 @@ curl -s -o /dev/null -w '%{http_code}\n' \
 
 | Principal | How it authenticates | Role |
 | --- | --- | --- |
-| `admin` (built-in) | `just uc=local token` (self-signed at startup) | **Metastore OWNER** — the superuser used for bootstrapping |
+| `admin` (built-in) | `just uc=local token` (signed on demand by `bin/uc-admin-token`) | **Metastore OWNER** — creates catalogs, users and grants; used for bootstrapping |
 | `power-user@uc-demos.dev` | `just uc=local token-for power-user@uc-demos.dev` | Delegated admin: can create catalogs/credentials/locations; **owns** catalog `demo` + schema `demo.workshop` |
 | `scott@uc-demos.dev` | `just uc=local token-for scott@uc-demos.dev` | **Author** on `demo.workshop` (USE, CREATE TABLE, SELECT, MODIFY) |
 | `jules@uc-demos.dev` | `just uc=local token-for jules@uc-demos.dev` | **Read-write** on `demo.workshop` (USE, SELECT, MODIFY) |
@@ -87,9 +94,14 @@ curl -s -o /dev/null -w '%{http_code}\n' \
 
 Notes:
 
-- Unity Catalog OSS (through 0.7) has no API to grant true metastore `OWNER` to an
-  arbitrary email, so the built-in `admin` (the `token.txt` identity) stays the
-  real owner. `power-user` is a *delegated* admin via metastore-level grants.
+- Unity Catalog OSS (through 0.8) has no API to grant true metastore `OWNER` to an
+  arbitrary email, so the built-in `admin` stays the real owner. `power-user` is
+  a *delegated* admin via metastore-level grants.
+- Since 0.8 the metastore owner isn't a superuser over data: like everyone
+  else, `admin` needs ownership or grants to read a table, and it gets a 403
+  dropping a table that `scott` owns in `power-user`'s `demo` catalog. It can
+  still grant itself (or anyone) access, and it can take ownership of objects
+  that have none (`just uc=local claim-unowned`).
 - There is no external identity provider here. `just token-for <email>` mints a
   UC-internal RS512 JWT locally, signed with the server's own key — UC accepts it
   exactly like an OIDC-exchanged token. It only works for a user that exists and
@@ -122,8 +134,10 @@ first token. To switch personas, restart the marimo kernel and run the cell
 with the new token.
 
 **B. Via `UC_TOKEN` env (whole session).** Put a token in `.env` as
-`UC_TOKEN=...` then `just uc=local restart`. The notebook picks it up
-automatically (`common.initialize(catalog="demo")`).
+`UC_TOKEN=...` then `just uc=local up-detached`, which recreates the marimo
+containers with it. The notebooks pick it up automatically
+(`common.initialize(catalog="demo")`, and `common.uc_api` /
+`common.ensure_catalog` for their REST calls).
 
 To get the admin token for `UC_TOKEN`, use `just uc=local token`.
 
@@ -137,14 +151,17 @@ This is the fun part — watch RBAC in action.
 
 Mint lisa's token and use it in a notebook cell against `demo.workshop`. A
 `SELECT` succeeds; an `INSERT`/`UPDATE` is denied — lisa has `SELECT` but not
-`MODIFY`. From Spark, the denied write currently hangs instead of raising an
-error, so interrupt the cell (see
+`MODIFY`. UC hands her a read-only session for the table, so from Spark the
+write fails within seconds with `S3Exception: Access Denied (403)` from RustFS,
+and nothing is committed (on UC 0.7 it hung; see
 [authentication.md](authentication.md#troubleshooting)).
 
 ### 2. `robert` is denied, then granted live
 
 Robert starts with no grants, so any access to `demo` returns
-`PERMISSION_DENIED` (403). Grant him read access and watch it start working:
+`PERMISSION_DENIED` (403) — from Spark, `loadTable call failed with: 403`. Listing
+works but comes back empty: UC 0.8 filters out what he can't see. Grant him read
+access and watch it start working:
 
 ```bash
 # read-only for robert on the whole workshop schema (inherits to its tables)
@@ -176,10 +193,11 @@ spark.sql("INSERT INTO demo.workshop.pets VALUES (1, 'ada'), (2, 'linus')")
 spark.sql("SELECT * FROM demo.workshop.pets ORDER BY id").show()
 ```
 
-The write lands in RustFS under `s3://uc-warehouse/__unitystorage/tables/...`.
-Because lisa/jules were granted `SELECT`/`MODIFY` at the schema level, they can
-immediately read (and, for jules, write) this brand-new table — the grants
-inherit down the catalog -> schema -> table hierarchy.
+The write lands in RustFS under `s3://uc-warehouse/__unitystorage/tables/...`,
+written with a session UC minted for that table alone (it can't list the rest of
+the bucket). Because lisa/jules were granted `SELECT`/`MODIFY` at the schema
+level, they can immediately read (and, for jules, write) this brand-new table —
+the grants inherit down the catalog -> schema -> table hierarchy.
 
 ---
 
@@ -191,11 +209,11 @@ inherit down the catalog -> schema -> table hierarchy.
   RustFS data, and the `uc_conf` volume that holds the JWT signing keys).
 - `just uc=local down-volumes` / `just uc=local clean` — wipe everything.
 
-**Key-persistence caveat (auth mode):** the JWT signing keys and admin
-`token.txt` live in the `uc_conf` volume and survive `down`/`restart`, so tokens
-keep working. `down-volumes`/`clean` regenerate the keys — after that, re-fetch
-the admin token (`just uc=local token`), re-run `just uc=local bootstrap-users`,
-and re-mint persona tokens.
+**Key-persistence caveat (auth mode):** the JWT signing key lives in the
+`uc_conf` volume and survives `down`/`restart`, so tokens keep working.
+`down-volumes`/`clean` regenerate it — after that, re-fetch the admin token
+(`just uc=local token`), re-run `just uc=local bootstrap-users`, and re-mint
+persona tokens.
 
 ---
 
@@ -206,16 +224,20 @@ and re-mint persona tokens.
 - **403 PERMISSION_DENIED** — authenticated but not authorized. The principal
   lacks the needed privilege (e.g. `USE CATALOG` + `USE SCHEMA` + `SELECT`).
   Grant it with `just uc=local grant ...`. Note: objects created earlier under
-  *no-auth* have `owner: null`, so even the metastore admin needs explicit grants
-  on them — prefer the `demo` catalog created by the bootstrap.
+  *no-auth* have `owner: null`, so even the metastore admin can't read their
+  data — `just uc=local claim-unowned` makes admin their owner.
 - **`This Unity Catalog endpoint is disabled for MANAGED Delta tables ...`** —
   expected; managed tables use the Delta REST API path (what Spark uses
   automatically). Nothing to do.
 - **`403 Forbidden` / `AccessDeniedException` on `s3://uc-warehouse/...`** — the
-  RustFS STS credential UC vends has expired. Refresh with
-  `just uc=local rotate-creds`, then restart the Spark session. See
-  [AGENTS.md](../../AGENTS.md) for details.
-- **Port 9000/9001 already allocated** — another local stack is using RustFS's
-  ports. Start with different host ports, e.g.
-  `RUSTFS_API_PORT=9010 RUSTFS_CONSOLE_PORT=9011 just uc=local demo-auth`
-  (the in-network `rustfs:9000` endpoint is unaffected).
+  session UC vended doesn't cover that path or operation: it reaches only its
+  own table's files, and only reads unless write access was granted. There's
+  nothing to rotate any more (UC 0.7 needed `rotate-creds` for its 12-hour
+  token); long-running sessions renew their one-hour credentials themselves.
+  See [AGENTS.md](../../AGENTS.md) for details.
+- **Port 8080 / 9000 / 9001 / 5432 already allocated** — another local stack is
+  using the ports. Start with different host ports, e.g.
+  `UC_PORT=8280 RUSTFS_API_PORT=9010 RUSTFS_CONSOLE_PORT=9011 POSTGRES_PORT=5442 just uc=local demo-auth`
+  (or set them in `.env`). The in-network endpoints (`unitycatalog:8080`,
+  `rustfs:9000`) are unaffected, and the recipes and scripts follow the
+  published UC port.

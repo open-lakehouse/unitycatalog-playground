@@ -7,7 +7,7 @@ app = marimo.App(width="medium")
 @app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
-    # Native Apache Iceberg tables in Unity Catalog 0.7 — PyIceberg
+    # Native Apache Iceberg tables in Unity Catalog 0.8 — PyIceberg
     ---
     [PyIceberg](https://py.iceberg.apache.org/) is a pure-Python Iceberg client:
     no JVM and no Spark. It talks to Unity Catalog through the same **Iceberg
@@ -15,9 +15,13 @@ def _(mo):
     and reads and writes Parquet data files directly with PyArrow, using the
     short-lived storage credentials UC vends for each table.
 
-    In UC 0.7 the Iceberg REST catalog is read/write and governed. A table created
-    without a location is a **managed** native Iceberg table. With a location
-    it is **external**. This notebook:
+    Since UC 0.7 the Iceberg REST catalog is read/write and governed. A table
+    created without a location is a **managed** native Iceberg table. With a
+    location it is **external**. In 0.8, UC mints those credentials itself: for
+    every table it calls STS `AssumeRole` on the bundled RustFS (through the
+    `rustfs_warehouse` external location) and vends a one-hour session narrowed
+    to the table's path, together with the location's `s3.endpoint`, path style
+    and region. PyIceberg needs no S3 settings of its own. This notebook:
 
     1. Loads a PyIceberg `RestCatalog` bound to the UC catalog `unity`.
     2. Creates a namespace (= UC schema) and updates its properties.
@@ -30,7 +34,11 @@ def _(mo):
     > Run this from the **`marimo-iceberg`** service (`:2719`), which ships
     > `pyiceberg[pyarrow,pandas]`. PyIceberg needs no Spark, so the notebook
     > also runs under `just edit-iceberg` on your laptop: point `UC_SERVER_URL`
-    > at `http://localhost:8080` and `S3_ENDPOINT_URL` at `http://localhost:9000`.
+    > at `http://localhost:8080`. UC vends the endpoint it reaches RustFS on,
+    > `http://rustfs:9000`, and the vended endpoint wins over `S3_ENDPOINT_URL`,
+    > so the laptop must resolve `rustfs` too: add `127.0.0.1 rustfs` to
+    > `/etc/hosts` (and keep RustFS on host port 9000). With
+    > `UC_AUTHORIZATION=enable`, also set `UC_TOKEN`.
     """)
     return
 
@@ -115,7 +123,7 @@ def _(mo):
     ## Namespaces
 
     A namespace is a UC schema inside the `unity` catalog. Namespace properties
-    can be updated in place (new in 0.7) and come back as UC schema properties.
+    can be updated in place (since 0.7) and come back as UC schema properties.
     """)
     return
 
@@ -126,7 +134,7 @@ def _(NAMESPACE, catalog):
         NAMESPACE,
         properties={"comment": "Native Iceberg tables written by PyIceberg", "owner_team": "devrel"},
     )
-    print(catalog.update_namespace_properties(NAMESPACE, updates={"purpose": "uc-0.7-reference"}))
+    print(catalog.update_namespace_properties(NAMESPACE, updates={"purpose": "uc-0.8-reference"}))
     print("namespaces:", catalog.list_namespaces())
     print("properties:", catalog.load_namespace_properties(NAMESPACE))
     namespace_ready = NAMESPACE
@@ -210,8 +218,8 @@ def _(mo):
     mo.md(r"""
     ## Write: overwrite, then append
 
-    PyIceberg writes Parquet files to the table location with the credentials
-    from `loadTable`, then commits a new snapshot through UC. The rows are the
+    PyIceberg writes Parquet files to the table location with the session UC
+    vended in `loadTable`, then commits a new snapshot through UC. The rows are the
     100-pet sanctuary roster, written in two commits. They are built against the
     table's **current** Arrow schema, so columns added later (see *schema
     evolution* below) are simply null for older batches. The first write is an
@@ -344,7 +352,7 @@ def _(mo):
 
     Create a staging table with the evolved schema, fill it with the adopted
     pets, and rename it into place (`POST /v1/catalogs/unity/tables/rename`).
-    The existence checks (`HEAD` on a table) return the spec's `204` in UC 0.7.
+    The existence checks (`HEAD` on a table) return the spec's `204` (since 0.7).
     """)
     return
 
@@ -382,12 +390,14 @@ def _(mo):
     ## Drop vs. purge
 
     - `catalog.drop_table(...)` sends `purgeRequested=false`.
-      `catalog.purge_table(...)` sends `purgeRequested=true`, which UC 0.7
-      accepts.
+      `catalog.purge_table(...)` sends `purgeRequested=true`, which UC accepts
+      (since 0.7).
     - For **managed** tables, UC owns the storage either way. The drop queues a
       storage-cleanup task, and a background worker deletes the data after
       `server.storage-cleanup.initial-delay` (`PT5M` in the playground,
-      default `P7D`). This delay is not an undrop window.
+      default `P7D`). This delay is not an undrop window. To take a managed
+      table out of the catalog but keep its files, 0.8 adds the Iceberg REST
+      `unregister` operation (`POST .../tables/{table}/unregister`).
     - For **external** tables, dropping only removes the catalog entry.
 
     Enable the cell below to tear the demo down.

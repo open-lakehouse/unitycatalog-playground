@@ -1,71 +1,161 @@
 name: unitycatalog-playground
 
-# Version tags document the selected release; multi-architecture manifest
-# digests make every dependency immutable across Intel and ARM hosts. The one
-# exception is the default Unity Catalog image, a moving pre-release tag (see
-# the unitycatalog service).
+# Version tags document the selected release; multi-architecture index digests
+# make every image immutable across Intel and ARM hosts.
+#
+# uc=local start order (profile local-uc):
+#
+#   rustfs ─▶ rustfs-init (bucket + config) ─▶ upgrade-schema ─▶ unitycatalog
+#                                                                    │
+#   postgres ───────────────────────────────────────────────────────┘
+#                                                                    ▼
+#                              storage-init (registers RustFS with UC as a
+#                              storage credential + external location)
+#
+# `just uc=local up-detached` / `start` wait for storage-init before returning.
+
+# Unity Catalog's image, shared by the server and its two one-shot helpers: the
+# official 0.8.0 release by default. UC_IMAGE in .env selects another 0.8+
+# build. Builds before 0.8.0 don't work with this stack: they have no
+# --upgrade-schema step and no s3_compatible_access_key storage credentials.
+x-unitycatalog-image: &unitycatalog-image ${UC_IMAGE:-unitycatalog/unitycatalog:v0.8.0@sha256:204992385962d650fc452e109a545cb16a83968dde5085b4b717661040957831}
+
 services:
   # Bundled local Unity Catalog server. Gated behind the `local-uc` profile so a
-  # plain `docker compose up` runs ONLY marimo-spark (talking to a remote/managed
-  # UC). Start this too with:  docker compose --profile local-uc up
+  # plain `docker compose up` runs ONLY the marimo services (talking to a
+  # remote/managed UC). Start this too with:  docker compose --profile local-uc up
   # (or via the Justfile:  just uc=local up).
-  # See https://github.com/unitycatalog/unitycatalog/blob/main/compose.yaml.
   #
-  # Metadata is stored in the companion `postgres` service (UC v0.6+). Point
-  # etc/conf/hibernate.properties at that DB; the JDBC driver ships with the
-  # server image via the casbin jdbc-adapter transitive dependency.
+  # Metadata is stored in the companion `postgres` service. Since 0.8 the
+  # schema is managed by Flyway: `upgrade-schema` brings it to this release
+  # before the server starts, and the server refuses to start on an empty or
+  # older database.
   #
   # Managed table DATA lives in the `rustfs` S3 object store (not a local file
-  # path). The server config is rendered into the `uc_conf` volume by the
-  # `rustfs-init` one-shot, which injects freshly-minted RustFS S3 credentials
-  # into server.properties — hence the depends_on service_completed_successfully.
-  #
-  # The server image is selectable with UC_IMAGE in .env. The default is the
-  # newfrontdocker UC 0.8.0-SNAPSHOT pre-release build (multi-arch). It's a
-  # moving tag, so it isn't digest-pinned, and compose never re-pulls an image
-  # it already has: `just uc=local pull` fetches the latest build. .env.example
-  # lists the official 0.7.0 release, pinned by digest, to switch back to.
+  # path). For every table, UC calls STS AssumeRole on RustFS and vends a
+  # short-lived session narrowed to the table's path, together with the external
+  # location's endpoint, region and addressing style. The server reaches RustFS
+  # through the same credential + external location (`storage-init`) for its own
+  # S3 IO: the first metadata.json of each native Iceberg table, and deleting
+  # dropped managed data.
   unitycatalog:
     profiles:
       - local-uc
-    image: ${UC_IMAGE:-newfrontdocker/unitycatalog:v0.8.0-SNAPSHOT}
+    image: *unitycatalog-image
     hostname: unitycatalog
     container_name: unitycatalog
+    # Sets UC_SERVER_CREDENTIAL_ENCRYPTION_KEY, then runs bin/start-uc-server.
+    command: ["sh", "/playground/start-server.sh"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      upgrade-schema:
+        condition: service_completed_successfully
+    environment:
+      # Encrypts the secret key of the RustFS storage credential in Postgres.
+      # Blank: the key rustfs-init generated into uc_conf (kept until
+      # `just down-volumes` / `just clean`).
+      UC_SERVER_CREDENTIAL_ENCRYPTION_KEY: ${UC_SERVER_CREDENTIAL_ENCRYPTION_KEY:-}
+      # Must match the postgres service. 0.8 deprecates it in hibernate.properties.
+      UC_HIBERNATE_CONNECTION_PASSWORD: ${POSTGRES_PASSWORD:-uc_default_password}
+    ports:
+      # UC_PORT moves the host port, e.g. when another UC already holds 8080.
+      - "${UC_PORT:-8080}:8080"
+    volumes:
+      # etc/conf (server.properties + hibernate.properties + log4j2) is rendered
+      # by rustfs-init from ./etc/conf; the server writes its token signing key
+      # here on first start. nocopy: never seed the volume with the image's own
+      # etc/conf. Using a volume (rather than bind-mounting the individual files)
+      # avoids a chicken-and-egg with the runtime-rendered server.properties.
+      - type: volume
+        source: uc_conf
+        target: /home/unitycatalog/etc/conf
+        volume:
+          nocopy: true
+      - type: bind
+        source: ./etc/unitycatalog
+        target: /playground
+        read_only: true
+    healthcheck:
+      # The image has bash but no curl: healthy once the server accepts connections.
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080"]
+      interval: 5s
+      timeout: 3s
+      start_period: 30s
+      retries: 24
+    networks:
+      - unity
+
+  # One-shot, before the server: brings UC's Postgres schema to the image's
+  # version (Flyway). A no-op once the schema is current, so it runs on every up.
+  upgrade-schema:
+    profiles:
+      - local-uc
+    image: *unitycatalog-image
+    container_name: unitycatalog-upgrade-schema
+    command: ["./bin/start-uc-server", "--upgrade-schema"]
     depends_on:
       postgres:
         condition: service_healthy
       rustfs-init:
         condition: service_completed_successfully
     environment:
-      # Since 0.7 the server itself does S3 IO: it writes the first metadata.json
-      # of every native Iceberg table and deletes dropped managed data. UC (0.7
-      # and the 0.8 snapshot) has no custom-endpoint setting (unitycatalog PR
-      # #1636 was closed unmerged), so point the AWS SDK's service-specific
-      # endpoint at RustFS instead. The SDK addresses buckets virtual-hosted
-      # style (<bucket>.rustfs), which the `rustfs` service answers via
-      # RUSTFS_SERVER_DOMAINS + a network alias.
-      AWS_ENDPOINT_URL_S3: http://rustfs:9000
-    ports:
-      - "8080:8080"
+      UC_HIBERNATE_CONNECTION_PASSWORD: ${POSTGRES_PASSWORD:-uc_default_password}
     volumes:
-      # etc/conf (server.properties + hibernate.properties + log4j2) is populated
-      # by rustfs-init from ./etc/conf, with live S3 creds injected. Using a volume
-      # (rather than bind-mounting the individual files) avoids a chicken-and-egg
-      # with the runtime-rendered server.properties.
       - type: volume
         source: uc_conf
         target: /home/unitycatalog/etc/conf
+        volume:
+          nocopy: true
+    networks:
+      - unity
+
+  # One-shot, once UC is up: registers RustFS's keys as an
+  # s3_compatible_access_key storage credential (with a role ARN and STS
+  # endpoint, so UC calls AssumeRole for every vend) and the bucket as an
+  # external location on RustFS's endpoint. See etc/unitycatalog/storage-init.sh.
+  storage-init:
+    profiles:
+      - local-uc
+    image: *unitycatalog-image
+    container_name: unitycatalog-storage-init
+    command: ["sh", "/playground/storage-init.sh"]
+    depends_on:
+      unitycatalog:
+        condition: service_healthy
+    environment:
+      UC_SERVER: http://unitycatalog:8080
+      RUSTFS_ENDPOINT: http://rustfs:9000
+      RUSTFS_ACCESS_KEY: ${RUSTFS_ACCESS_KEY:-rustfsadmin}
+      RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY:-rustfsadmin}
+      UC_STORAGE_BUCKET: ${UC_STORAGE_BUCKET:-uc-warehouse}
+      UC_AUTHORIZATION: ${UC_AUTHORIZATION:-disable}
+    volumes:
+      # With auth on, bin/uc-admin-token signs an admin token with the server's
+      # key, which it reads here.
+      - type: volume
+        source: uc_conf
+        target: /home/unitycatalog/etc/conf
+        read_only: true
+        volume:
+          nocopy: true
+      - type: bind
+        source: ./etc/unitycatalog
+        target: /playground
+        read_only: true
     networks:
       - unity
 
   # RustFS — S3-compatible object store that backs the bundled local Unity
-  # Catalog (uc=local). Replaces the old ./uc_data file bind mount so managed
-  # tables live on real object storage (s3://…), closely mirroring a cloud UC.
-  # S3 API on :9000, web console on :9001 (log in with RUSTFS_ACCESS_KEY/SECRET).
+  # Catalog (uc=local), so managed tables live on real object storage (s3://…),
+  # closely mirroring a cloud UC. It also answers STS AssumeRole on the same
+  # port, which is where UC mints the sessions it vends. S3 API on :9000, web
+  # console on :9001 (log in with RUSTFS_ACCESS_KEY/SECRET). 1.0.4 is the
+  # release UC 0.8 tests its S3-compatible storage against.
   rustfs:
     profiles:
       - local-uc
-    image: rustfs/rustfs:1.0.0@sha256:8cc9801755448b71a786705ce76692c77e14936cccd87cf2fc31842e58f4d1ff
+    image: rustfs/rustfs:1.0.4@sha256:ed9210d6411d77ffceb70d94b964a3cb7d225983368bc25bebe01e995293dcc2
     hostname: rustfs
     container_name: rustfs
     environment:
@@ -73,9 +163,6 @@ services:
       RUSTFS_ADDRESS: 0.0.0.0:9000
       RUSTFS_CONSOLE_ADDRESS: 0.0.0.0:9001
       RUSTFS_CONSOLE_ENABLE: "true"
-      # Accept virtual-hosted-style requests (<bucket>.rustfs:9000) from the UC
-      # server's AWS SDK; path-style requests to rustfs:9000/<bucket> keep working.
-      RUSTFS_SERVER_DOMAINS: rustfs
       # Local dev root credentials. Override in .env for anything exposed.
       RUSTFS_ACCESS_KEY: ${RUSTFS_ACCESS_KEY:-rustfsadmin}
       RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY:-rustfsadmin}
@@ -89,17 +176,13 @@ services:
         source: rustfs_data
         target: /data
     networks:
-      unity:
-        aliases:
-          # Virtual-hosted-style DNS name for the UC storage bucket (see the
-          # AWS_ENDPOINT_URL_S3 note on the unitycatalog service).
-          - ${UC_STORAGE_BUCKET:-uc-warehouse}.rustfs
+      - unity
 
   # One-shot bootstrap for the local S3 stack: waits for RustFS, creates the UC
-  # bucket, mints a short-lived STS credential (AssumeRole), and renders the UC
-  # server config into the `uc_conf` volume with those creds. See
-  # etc/rustfs/bootstrap.sh for the why (v0.6 UC + non-AWS S3 credential vending).
-  # The STS credential expires (default 12h) — refresh via `just uc=local rotate-creds`.
+  # bucket, renders the UC server config into the `uc_conf` volume (bucket,
+  # region, server.authorization), and generates the credential encryption key
+  # once. See etc/rustfs/bootstrap.sh. No credential is minted here any more:
+  # UC calls RustFS's STS itself (see storage-init).
   rustfs-init:
     profiles:
       - local-uc
@@ -115,7 +198,6 @@ services:
       RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY:-rustfsadmin}
       UC_STORAGE_BUCKET: ${UC_STORAGE_BUCKET:-uc-warehouse}
       S3_REGION: ${S3_REGION:-us-east-1}
-      STS_DURATION_SECONDS: ${STS_DURATION_SECONDS:-43200}
       # Rendered into server.properties as server.authorization. Persisted in
       # .env by `just uc=local auth=enable|disable set-auth` (see docs/uc/authentication.md).
       UC_AUTHORIZATION: ${UC_AUTHORIZATION:-disable}
@@ -206,12 +288,14 @@ services:
       - UC_SERVER_URL=${UC_SERVER_URL:-unitycatalog}
       - UC_SERVER_PORT=${UC_SERVER_PORT:-8080}
       # Bearer token for an auth-enabled Unity Catalog server (see .env.example).
-      # Blank for the local quickstart server, which runs without auth.
+      # Blank while auth is disabled. With UC_AUTHORIZATION=enable, set it to
+      # `just uc=local token` (admin) or `just uc=local token-for <email>`.
       - UC_TOKEN=${UC_TOKEN:-}
       # S3 endpoint the notebooks point Spark's S3A client at. `just uc=local`
-      # sets this to the in-network RustFS service (http://rustfs:9000). Blank
-      # for AWS S3 or a remote UC backed by real S3 — the notebooks then skip the
-      # custom-endpoint / path-style / plaintext toggles.
+      # sets this to the in-network RustFS service (http://rustfs:9000), the
+      # same endpoint UC's external location vends. Blank for AWS S3 or a remote
+      # UC backed by real S3 — the notebooks then skip the custom-endpoint /
+      # path-style / plaintext toggles.
       - S3_ENDPOINT_URL=${S3_ENDPOINT_URL:-}
       - S3_REGION=${S3_REGION:-us-east-1}
       # Spark major.minor version the notebook uses to resolve Maven packages in
@@ -219,8 +303,9 @@ services:
       # be major.minor (e.g. 4.2); the notebook trims it and falls back to 4.2.
       - SPARK_VERSION=${SPARK_VERSION:-4.2}
       # unitycatalog-spark connector version for the Delta / metric-view
-      # notebooks. Unset -> the default in notebooks/common.py. Set it in .env to
-      # try another build, e.g. a 0.8.0-SNAPSHOT published to ~/.ivy2/local.
+      # notebooks. Unset -> the default in notebooks/common.py (0.8.0, matching
+      # the bundled server). Set it in .env to try another build, e.g. a
+      # SNAPSHOT published to ~/.ivy2/local with `build/sbt publishLocal`.
       - UNITY_CATALOG_VERSION
       # CPU / RAM for the local Spark session the notebooks build. They run Spark
       # in local[N] mode, so the whole job runs in ONE (driver) JVM:
@@ -259,7 +344,7 @@ services:
       # (the up recipes do this automatically): docker network create uc-shared
       - uc-shared
 
-  # Spark 4.1 + Iceberg + PyIceberg notebooks for UC 0.7 native Iceberg tables,
+  # Spark 4.1 + Iceberg + PyIceberg notebooks for UC native Iceberg tables (0.7+),
   # served on :2719 from marimo-playground/notebooks/iceberg/. A separate image
   # because iceberg-spark-runtime does not exist for Spark 4.2 (marimo-spark).
   # Environment / mounts mirror marimo-spark; see the comments there.
@@ -318,6 +403,8 @@ volumes:
   # Managed table DATA for the bundled local UC (RustFS object store). Wiped by
   # `just clean` / `just down-volumes`.
   rustfs_data:
-  # UC server config (etc/conf) rendered by rustfs-init with live S3 creds.
-  # Ephemeral — always regenerated on the next `up`.
+  # UC server config (etc/conf), re-rendered by rustfs-init on every `up`, plus
+  # what must outlive a restart: the credential encryption key and the
+  # server's token signing key. Wiped by `just clean` / `just down-volumes`
+  # (which invalidates every token minted before).
   uc_conf:

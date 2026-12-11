@@ -33,11 +33,13 @@ def _(mo):
     > (`io.unitycatalog:unitycatalog-spark_4.2_2.13`) from **0.6.0** on. UC 0.5.0
     > previewed the catalog side; 0.6.0 is the first release with full support.
     > The next cell prints the connector version this session resolved
-    > (`UNITY_CATALOG_VERSION` in `.env`, default 0.6.0).
+    > (`UNITY_CATALOG_VERSION` in `.env`, default 0.8.0).
     >
-    > **Server.** `uc=local` runs the `newfrontdocker/unitycatalog:v0.8.0-SNAPSHOT`
-    > pre-release build by default. Set `UC_IMAGE` in `.env` to run another
-    > build, such as the pinned 0.7.0 release.
+    > **Server.** `uc=local` runs the official `unitycatalog/unitycatalog:v0.8.0`
+    > release. Metric views work the same as on 0.6 / 0.7; what 0.8 changes
+    > underneath is storage: the source table's data reaches Spark through a
+    > one-hour RustFS STS session UC mints for that table alone. Set `UC_IMAGE`
+    > in `.env` to run another 0.8+ build.
     """)
     return
 
@@ -135,7 +137,8 @@ def _(mo):
     bearer token when one is set.
 
     The equivalent curl call from the host (add
-    `-H "Authorization: Bearer $UC_TOKEN"` when authorization is enabled):
+    `-H "Authorization: Bearer $UC_TOKEN"` when authorization is enabled, and
+    use your `UC_PORT` if you moved UC off 8080):
 
     ~~~bash
     curl -X POST "http://localhost:8080/api/2.1/unity-catalog/catalogs" \
@@ -218,7 +221,11 @@ def _(mo):
     to `ecomm.consumer`. `CREATE SCHEMA` needs `USE CATALOG` + `CREATE SCHEMA` on
     `ecomm`. The bundled local UC runs with authorization disabled by default
     (`UC_AUTHORIZATION=disable`), so this just works. With it enabled, the
-    session's `UC_TOKEN` needs those privileges (see `docs/uc/authentication.md`).
+    session's `UC_TOKEN` needs those privileges (see `docs/uc/authentication.md`):
+    the admin token has them, and whoever creates the catalog owns it. A catalog
+    created while auth was off has no owner, and once auth is on not even the
+    admin can read its tables' data until `just uc=local claim-unowned` makes
+    admin the owner.
     """)
     return
 
@@ -610,6 +617,10 @@ def _(mo):
     ~~~bash
     curl -s "http://localhost:8080/api/2.1/unity-catalog/tables/ecomm.consumer.orders_last_7_day_sales"
     ~~~
+
+    With auth on, add `--auth_token "$(docker exec unitycatalog ./bin/uc-admin-token)"`
+    to the CLI call (since 0.8 the server signs admin tokens on demand instead
+    of writing `token.txt`), or `-H "Authorization: Bearer $UC_TOKEN"` to curl.
 
     ### Fallback: parquet external source
 

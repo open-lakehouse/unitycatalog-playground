@@ -5,6 +5,9 @@ Guidance for coding agents working in this repository.
 This repo is a **Unity Catalog OSS playground**: a Dockerized (or local `uv`)
 marimo + Spark notebook environment for exploring catalog-managed Delta tables
 and (UC 0.7+) native Apache Iceberg tables through UC's Iceberg REST catalog.
+The bundled server (`uc=local`) is the official Unity Catalog **0.8.0** release,
+with table data on RustFS reached through UC 0.8's S3-compatible storage
+credentials and STS.
 
 Prefer the `just` recipes in the root `Justfile` over raw `docker compose`
 commands. Run `just` (or `just help`) to list them.
@@ -117,18 +120,19 @@ Then edit `.env`:
 | `SPARK_VERSION` | Spark line for `marimo-spark` Maven coordinates (default `4.2`). `marimo-iceberg` pins `4.1`. |
 | `ICEBERG_VERSION` | `iceberg-spark-runtime-4.1_2.13` / `iceberg-aws-bundle` version for `marimo-iceberg` (default `1.11.0`). |
 | `UC_ICEBERG_CATALOG` | UC catalog used as the Iceberg REST `warehouse` + Spark catalog name (default `unity`). |
-| `UC_SERVER_URL` / `UC_SERVER_PORT` / `UC_TOKEN` | Unity Catalog endpoint. Defaults talk to the bundled `unitycatalog` service. |
-| `UC_IMAGE` | Bundled UC server image (`uc=local`). Unset: `newfrontdocker/unitycatalog:v0.8.0-SNAPSHOT`, a moving pre-release tag (`just uc=local pull`). `.env.example` lists the digest-pinned official 0.7.0 to switch back to. |
-| `UNITY_CATALOG_VERSION` | `unitycatalog-spark` connector version for `marimo-spark` (unset: `0.6.0` from `common.py`). Point it at a `build/sbt publishLocal` build in `~/.ivy2/local` to test an unreleased connector. |
+| `UC_SERVER_URL` / `UC_SERVER_PORT` / `UC_TOKEN` | Unity Catalog endpoint the notebooks use. Defaults talk to the bundled `unitycatalog` service. `UC_TOKEN` is needed once auth is on (`just uc=local token` / `token-for`); while auth is off UC ignores it, even an expired one. |
+| `UC_IMAGE` | Bundled UC image (`uc=local`), shared by the server and its `upgrade-schema` / `storage-init` one-shots. Unset: the official `unitycatalog/unitycatalog:v0.8.0`, digest-pinned in `docker-compose.yaml`. Builds before 0.8.0 don't work with this stack (no `--upgrade-schema`, no `s3_compatible_access_key`). A moving tag such as `newfrontdocker/unitycatalog:v0.8.0-SNAPSHOT` needs `just uc=local pull`. |
+| `UC_PORT` | Host port for the bundled UC (default `8080`). The recipes and `scripts/` follow the published port. |
+| `UC_SERVER_CREDENTIAL_ENCRYPTION_KEY` | Encrypts the RustFS storage credential's secret in Postgres (32 bytes, base64). Blank: `rustfs-init` generates one into `uc_conf`, kept until `down-volumes` / `clean`. |
+| `UNITY_CATALOG_VERSION` | `unitycatalog-spark` connector version for `marimo-spark` (unset: `0.8.0` from `common.py`). Point it at a `build/sbt publishLocal` build in `~/.ivy2/local` to test an unreleased connector. |
 | `UC_AUTHORIZATION` | `enable` / `disable` (default). Rendered into the bundled UC's `server.authorization` by `rustfs-init` (`uc=local`). Written by `just uc=local auth=... set-auth` / `demo-auth` / `demo-noauth`. |
-| `POSTGRES_*` | Local UC Postgres (`uc=local`). Keep in sync with `etc/conf/hibernate.properties`. |
+| `POSTGRES_*` | Local UC Postgres (`uc=local`). `POSTGRES_PASSWORD` also reaches UC as `UC_HIBERNATE_CONNECTION_PASSWORD`; keep the DB / user in sync with `etc/conf/hibernate.properties`. |
 | `HOST_IVY_DIR` | Host Ivy repo bind-mounted into the container (default `~/.ivy2`). |
-| `RUSTFS_ACCESS_KEY` / `RUSTFS_SECRET_KEY` | RustFS root credentials (`uc=local`). Local-only dev defaults (`rustfsadmin`). |
-| `UC_STORAGE_BUCKET` | S3 bucket used as the UC managed-tables storage root (default `uc-warehouse`). |
-| `S3_REGION` | Region label for S3/STS (default `us-east-1`; RustFS is region-agnostic). |
-| `STS_DURATION_SECONDS` | Lifetime of the STS credential UC vends (default `43200` = 12h max). |
+| `RUSTFS_ACCESS_KEY` / `RUSTFS_SECRET_KEY` | RustFS root credentials (`uc=local`). Local-only dev defaults (`rustfsadmin`). `storage-init` registers them with UC as the `rustfs` storage credential; clients never see them. |
+| `UC_STORAGE_BUCKET` | S3 bucket used as the UC managed-tables storage root and the `rustfs_warehouse` external location (default `uc-warehouse`). Changing it needs `down-volumes`. |
+| `S3_REGION` | Region label for S3 (default `us-east-1`; RustFS is region-agnostic). |
 | `RUSTFS_API_PORT` / `RUSTFS_CONSOLE_PORT` | Host ports for the RustFS S3 API / web console (default `9000` / `9001`). |
-| `S3_ENDPOINT_URL` | S3 endpoint Spark's S3A client targets. Leave blank — `just uc=local` sets it to `http://rustfs:9000`. |
+| `S3_ENDPOINT_URL` | Fallback S3 endpoint for the notebooks' S3 clients. Leave blank — `just uc=local` sets it to `http://rustfs:9000`; since 0.8 UC vends the external location's endpoint with each table's credentials, and that one wins. |
 
 `docker compose` loads `.env` automatically.
 
@@ -141,7 +145,7 @@ recipe accepts `uc=remote` (default) or `uc=local`.
 | Mode | What starts |
 | --- | --- |
 | `remote` (default) | `marimo-spark` + `marimo-iceberg`. Point them at an external UC via `.env`. |
-| `local` | Bundled `unitycatalog` (`UC_IMAGE`, default the `newfrontdocker/unitycatalog:v0.8.0-SNAPSHOT` pre-release) + Postgres metadata DB + `rustfs` object store (+ `rustfs-init` bootstrap) **plus** both marimo services. |
+| `local` | Bundled `unitycatalog` (`UC_IMAGE`, default the official `unitycatalog/unitycatalog:v0.8.0`) + its `upgrade-schema` / `storage-init` one-shots + Postgres metadata DB + `rustfs` object store (+ `rustfs-init` bootstrap) **plus** both marimo services. |
 
 Two notebook services run side by side:
 
@@ -155,23 +159,23 @@ just build                 # build marimo-spark + marimo-iceberg
 just rebuild               # no-cache rebuild
 just up                    # remote UC, foreground
 just uc=local up           # bundled local UC + marimo, foreground
-just uc=local start        # build + up -d + print both marimo URLs/tokens
+just uc=local up-detached  # same, detached; returns once storage-init has registered RustFS
+just uc=local start        # build + up-detached + print both marimo URLs/tokens
 just url                   # print http://localhost:2718?access_token=... (marimo-spark)
 just url-iceberg           # print http://localhost:2719?access_token=... (marimo-iceberg)
 just logs / just logs-marimo / just logs-iceberg
 just ps
 just down                  # stop containers/networks; keep named volumes (alias: just stop)
-just down-volumes          # down + delete named volumes (wipes local UC Postgres + RustFS data)
+just down-volumes          # down + delete named volumes (wipes local UC Postgres + RustFS data + signing key)
 just clean                 # down-volumes + delete the local marimo images
 just smoke-iceberg         # run notebooks/iceberg/ci-smoke-iceberg.py in marimo-iceberg (needs the stack up)
-just uc=local rotate-creds # re-mint the RustFS STS credential UC vends + restart UC (after ~12h)
-just uc=local rustfs-url   # print the RustFS console + S3 API URLs
-just uc=local pull         # pull the latest UC_IMAGE build (moving SNAPSHOT tag); then just uc=local up-detached
-just uc=local db-upgrade   # once, on a uc_postgres_data volume created by UC 0.6
+just uc=local rustfs-url   # print the RustFS console + S3 API URLs (the published ports)
+just uc=local pull         # pull the latest UC_IMAGE build (for a moving tag); then just uc=local up-detached
 just uc=local demo-noauth  # build + start with auth disabled + print URLs
 just uc=local demo-auth    # build + start with auth enabled + seed demo users + print admin token/URLs
 just uc=local auth=enable set-auth   # flip auth (saved to .env, re-renders uc_conf, restarts UC)
-just uc=local token        # print the admin (metastore OWNER) token
+just uc=local claim-unowned          # make admin the owner of every object created while auth was off
+just uc=local token        # print an admin (metastore OWNER) token, signed by bin/uc-admin-token
 just uc=local token-for <email>      # mint a token for a UC user (scripts/mint-user-token.sh)
 just uc=local bootstrap-users        # seed demo users + grants on demo.workshop (idempotent)
 just uc=local grant <grant|revoke> -t <type> -n <name> -p <principal> -P <privilege>
@@ -188,53 +192,76 @@ start the stack.
 
 With `uc=local`, Unity Catalog stores catalog metadata in Postgres 16.3 (same
 image/credentials as upstream `etc/db/postgres-example.yml`). Config lives in
-`etc/conf/hibernate.properties`; the JDBC driver is already on the server
+`etc/conf/hibernate.properties` (URL + user; the password comes from
+`UC_HIBERNATE_CONNECTION_PASSWORD`); the JDBC driver is already on the server
 classpath. Data is in the named volume `uc_postgres_data` and survives
 `just down` / restarts — use `just clean` or `just down-volumes` to wipe it.
 
-Upgrading a volume created by UC 0.6: Hibernate's `hbm2ddl=update` adds new
-tables/columns but never widens existing ones, and 0.7 stores Iceberg/namespace
-properties longer than 255 chars in `uc_properties.property_value`. Run
-`just uc=local db-upgrade` once (or `just clean` to start fresh).
+Since 0.8 the schema is managed by **Flyway**, not Hibernate: the server no
+longer creates or alters tables at startup, and refuses to start on an empty
+database or one older than its release. The one-shot `upgrade-schema` service
+runs `bin/start-uc-server --upgrade-schema` before every server start (a no-op
+once current). An existing volume created by UC 0.7 (Hibernate `hbm2ddl=update`)
+is adopted as the 0.7 baseline and migrated forward; verified on a copy of
+this playground's own pre-0.8 volume (no Flyway history: adopted, migrated to
+schema v28, catalogs and tables intact). A database from before 0.7 must run
+once on 0.7.0 first. `bin/start-uc-server --check-schema` reports what an upgrade
+would do without changing anything. There is no way back: a build older than
+the database's schema refuses to start.
 
 ### Local UC storage (RustFS)
 
 With `uc=local`, managed table DATA lives in **RustFS** (an S3-compatible object
 store), not a local file path — so `storage-root.tables=s3://<bucket>` and the
-stack behaves like a cloud UC. On startup the one-shot `rustfs-init` service:
+stack behaves like a cloud UC. UC 0.8 reaches S3-compatible storage itself,
+through a storage credential and an external location:
 
-1. waits for RustFS, creates `UC_STORAGE_BUCKET` if missing;
-2. mints a short-lived STS `AssumeRole` credential from RustFS;
-3. renders `etc/conf` into the `uc_conf` volume, injecting the bucket/region and
-   those creds into `server.properties`.
+1. `rustfs-init` (one-shot) waits for RustFS, creates `UC_STORAGE_BUCKET` if
+   missing, renders `etc/conf` into the `uc_conf` volume (bucket, region,
+   `UC_AUTHORIZATION`), and generates the credential encryption key once.
+2. `upgrade-schema` brings Postgres to the image's schema, then `unitycatalog`
+   starts (`etc/unitycatalog/start-server.sh` exports the encryption key).
+3. `storage-init` (one-shot, once UC is healthy) registers, create-or-update:
+   - storage credential `rustfs`: `s3_compatible_access_key` with the RustFS
+     root keys, an ARN-shaped `s3_role_arn` (RustFS ignores the role; setting
+     one turns STS on) and `s3_sts_endpoint=http://rustfs:9000`;
+   - external location `rustfs_warehouse`: `s3://<bucket>`, credential `rustfs`,
+     `endpoint=http://rustfs:9000`, `path_style_access=true`.
+   With auth on it acts as admin (`bin/uc-admin-token`). The logic lives in
+   `etc/unitycatalog/storage-init.sh`.
 
-Why STS: UC (the 0.7.0 release and the 0.8.0-SNAPSHOT build) has **no
-custom S3 endpoint support** (unitycatalog PR #1636 was closed unmerged). Its credential
-vendor returns static creds to Spark only when a **session token** is present,
-else it falls back to AWS STS (unreachable). RustFS — like MinIO — rejects a
-token it didn't issue, so `rustfs-init` mints a real RustFS STS token for UC to
-vend. The bootstrap logic lives in `etc/rustfs/bootstrap.sh`.
+For every credential request (Delta REST `.../credentials`, Iceberg `loadTable`
+/ `loadCredentials`), UC calls STS `AssumeRole` on RustFS with a session policy
+narrowed to the table's path and vends the one-hour session (fixed lifetime)
+together with `s3.endpoint`, `s3.path-style-access` and `client.region`. A READ
+session can't list the bucket, other tables, or write. The `unitycatalog-spark`
+0.8.0 connector applies the endpoint to S3A per bucket and renews the session;
+Iceberg Java and PyIceberg let the vended config win over catalog properties
+and refresh via `s3.session-token-expires-at-ms`. Nothing expires that needs
+rotating. The client-side `S3_ENDPOINT_URL` settings in `common.py` /
+`iceberg_common.py` remain as a fallback for a UC that vends no endpoint.
 
-The vended STS credential **expires** (default 12h, `STS_DURATION_SECONDS`).
-When managed-table reads/writes start failing with credential errors, refresh
-it with `just uc=local rotate-creds` (re-mints + restarts UC; bucket data is
-untouched). Object data is in the `rustfs_data` volume; `uc_conf` is regenerated
-each `up`. The notebooks set the client-side `fs.s3a.endpoint` / path-style /
-plaintext toggles from `S3_ENDPOINT_URL` (injected as `http://rustfs:9000` by
-`just uc=local`); UC still vends the credentials.
+The server uses the same credential + endpoint for its own S3 I/O: the first
+`metadata.json` of each native Iceberg table, and storage cleanup after a
+managed `DROP`. A path UC vends credentials for (managed root or `LOCATION`)
+must be covered by an external location; legacy `s3.*.0` keys can't take an
+endpoint and stay blank.
 
-UC 0.7 also does **server-side** S3 I/O: the Iceberg REST catalog writes each
-table's first `metadata.json`, and the storage-cleanup worker deletes dropped
-managed tables. With no endpoint property, the server reaches RustFS through
-the AWS SDK's `AWS_ENDPOINT_URL_S3=http://rustfs:9000` env var. The SDK then
-uses virtual-hosted addressing (`uc-warehouse.rustfs`), so Compose gives
-`rustfs` `RUSTFS_SERVER_DOMAINS=rustfs` and a `<bucket>.rustfs` network alias.
+What this replaced (UC 0.7 had **no custom S3 endpoint support**; unitycatalog
+PR #1636 was closed unmerged): `rustfs-init` minted one 12-hour RustFS STS
+token into `server.properties` (`s3.sessionToken.0`), which UC echoed to every
+client for the whole bucket; `just uc=local rotate-creds` re-minted it; and the
+server reached RustFS through `AWS_ENDPOINT_URL_S3` with virtual-hosted
+addressing (`RUSTFS_SERVER_DOMAINS` + a `<bucket>.rustfs` alias). All of that
+is gone, and so are `STS_DURATION_SECONDS` and `just uc=local db-upgrade`.
 
 Dropped **managed** tables are not deleted inline: UC queues a row in
 `uc_storage_cleanup_tasks` and a background worker deletes the storage after
 `server.storage-cleanup.initial-delay` (upstream default `P7D`; the template
 uses `PT5M` so the playground reclaims space quickly). The worker processes
 one task per `poll-interval` (`PT1M`). External tables are never deleted.
+Since 0.8, `POST .../tables/{table}/unregister` removes a managed Iceberg table
+from the catalog but keeps its files.
 
 ### Local UC authentication
 
@@ -245,59 +272,66 @@ set-auth` (or `demo-auth` / `demo-noauth`), never by editing the rendered file.
 Those recipes re-render `uc_conf` and restart UC when it's running.
 
 UC accepts only its own `internal`-issuer RS512 JWTs on API requests, signed
-with the key it keeps in `uc_conf` (`private_key.der`, `key_id.txt`), for an
-**enabled** UC user. `token.txt` is the `admin` service token (metastore OWNER,
-no expiry). `scripts/mint-user-token.sh` signs user tokens with the same key, so
-no identity provider is needed; `server.allowed-issuers` / `server.audiences`
-only apply to external-IdP token exchange at `POST /auth/tokens` and stay blank.
-`scripts/` (`_uc_lib.sh`, `bootstrap-users.sh`, `grant.sh`) read the key and
-admin token out of the running `unitycatalog` container and need `jq`,
-`openssl`, `curl`, `uuidgen`.
+with the key it keeps in `uc_conf` (`private_key.der` / `public_key.der`), for
+an **enabled** UC user; 0.8 doesn't check `kid` for internal tokens and no
+longer writes `key_id.txt`. It also no longer writes `token.txt` (it deletes a
+leftover one at startup): `bin/uc-admin-token`, run in the container's working
+directory, signs an `admin` service token (metastore OWNER, no expiry) on
+demand. `scripts/_uc_lib.sh` uses it (falling back to `token.txt` for older
+images), and `scripts/mint-user-token.sh` signs user tokens with the same key,
+so no identity provider is needed; `server.allowed-issuers` /
+`server.allowed-jwks-uris` / `server.audiences` only apply to external-IdP
+tokens and stay blank. `scripts/` (`_uc_lib.sh`, `bootstrap-users.sh`,
+`grant.sh`, `claim-unowned.sh`) need `jq`, `openssl`, `curl`, `uuidgen`.
+
+0.8 runs stricter privilege checks by default
+(`server.authorization.strict-privilege-checks=true`): table credentials need
+`USE CATALOG` + `USE SCHEMA` + `SELECT` (or ownership at each level), and
+neither metastore admin, parent ownership nor `MODIFY` alone qualifies, so the
+admin can grant on anything but has no data access of its own on tables other
+users own. Iceberg `loadTable` without read access returns metadata only.
+Grants on the wrong object type are rejected even with auth off. New
+privileges: `BROWSE`, `MANAGE`, `READ METADATA`, `WRITE VOLUME`,
+`CREATE MODEL VERSION`.
 
 Objects created while auth was disabled have no owner and no hierarchy links in
-`casbin_rule`, so even `admin` needs explicit grants on them; the `demo` catalog
-from `bootstrap-users` is created with auth on. `down-volumes` / `clean`
-regenerate the signing key and wipe users, so re-run `demo-auth`. See
-`docs/uc/authentication.md` (why + recipes) and `docs/uc/getting-started.md`
-(walkthrough).
+`casbin_rule`. With auth on, the admin can still list and describe them but UC
+won't vend their credentials. 0.8 supports ownership transfer (`PATCH` with
+`owner`), so `just uc=local claim-unowned` makes admin the owner of every
+ownerless credential, external location, catalog, schema, table, volume and
+model; the `demo` catalog from `bootstrap-users` is created with auth on.
+`down-volumes` / `clean` regenerate the signing key and wipe users, so re-run
+`demo-auth`. See `docs/uc/authentication.md` (why + recipes) and
+`docs/uc/getting-started.md` (walkthrough).
 
-#### Troubleshooting: `403 Forbidden` / `AccessDeniedException` on managed tables
+#### Troubleshooting: Spark resolution fails with `Multiple artifacts of the module org.jacoco#org.jacoco.agent;0.8.16 are retrieved to the same file!`
 
-Symptom — a `CREATE TABLE`, write, or read against a `unity.*` managed table
-fails with something like:
-
-```
-java.nio.file.AccessDeniedException: s3://uc-warehouse/__unitystorage/tables/<uuid>/_delta_log/_last_checkpoint:
-getFileStatus on s3://.../_last_checkpoint:
-software.amazon.awssdk.services.s3.model.S3Exception: Forbidden
-(Service: S3, Status Code: 403, Request ID: ...)
-```
-
-**This is an expired/invalid credential, not a missing object.** A brand-new
-table has no `_last_checkpoint` yet, so a valid credential would get a `404`
-(mapped to "not found"). A **`403`** means RustFS is *rejecting the credential*
-Spark is using.
-
-Root cause — UC reads `server.properties` (and thus the STS token) **only at
-startup**. The STS token lives ~12h, but the `unitycatalog` container often runs
-longer. A later `just uc=local up` re-runs `rustfs-init` and writes a **fresh**
-token into the `uc_conf` volume, but if it only *recreates `marimo-spark`* and
-leaves `unitycatalog` **Running** (not restarted), UC keeps vending the stale
-in-memory token. RustFS rejects it → `403`. Confirm with
-`docker ps` — if `unitycatalog` shows a much longer uptime than its STS lifetime
-(e.g. `Up 5 days`), it's serving an expired credential.
-
-Fix:
+Seen with the 0.8.0 connector on a machine whose `~/.ivy2` once resolved a
+**released** UC version (0.5.0 / 0.6.0) from `~/.ivy2/local` (an `sbt
+publishLocal` build). `delta-spark` 4.4.0 depends on `unitycatalog-client` /
+`unitycatalog-hadoop` 0.6.0; Ivy reuses the cached sbt descriptor, whose
+missing `master` conf turns the POM mapping `master(*)` into `*`, so every
+conf, test scope included, is resolved — and carried over when 0.8.0 evicts
+0.6.0. The result: testcontainers, mysql and an unshaded Hadoop 3.4.3 tree get
+downloaded, then retrieve fails on jacoco's `runtime` classifier. CI never sees
+it. Fix: delete the cache entries (not `~/.ivy2/local`) whose
+`ivydata-<ver>.properties` say `resolver=local-ivy` for a non-SNAPSHOT version,
+then re-run; resolution then takes seconds and pulls only the 0.8.0 jars:
 
 ```bash
-just uc=local rotate-creds   # re-mint STS token + restart UC so it reloads it
+grep -l '^resolver=local-ivy' -r ~/.ivy2/cache --include='ivydata-*.properties' | grep -v SNAPSHOT
 ```
 
-Then **restart the Spark session** so it re-fetches the now-valid vended
-credential — S3A caches the filesystem/credential for the life of a session, so
-an already-running notebook keeps hitting the stale one. Either restart the
-marimo kernel and re-run from the `common.initialize(...)` cell, or
-`docker restart marimo-spark` and reopen the printed URL.
+#### Troubleshooting: `403 Forbidden` / `AccessDeniedException` from RustFS
+
+With UC 0.8 a `403` from S3 means the vended session doesn't cover what Spark
+tried: it reaches only the table's own path, and only reads unless the caller
+has `MODIFY` (e.g. `lisa` inserting into `demo.workshop.pets` fails in seconds
+with `S3Exception: Access Denied (403)`). It is no longer an expired credential:
+sessions last an hour and are renewed by the clients, and there is nothing to
+rotate. (Before 0.8 this symptom meant the 12-hour RustFS token had expired
+while `unitycatalog` kept vending its in-memory copy; `rotate-creds` re-minted
+it.)
 
 ### Network
 
@@ -341,29 +375,38 @@ For a local `uv` run, point `UC_SERVER_URL` at a reachable UC (typically
 `http://localhost:8080`) and export `MAVEN_PROXY_URL` so Spark jar resolution
 uses the corporate Maven proxy.
 
+Against `uc=local`, the laptop also has to reach RustFS at the endpoint UC
+vends, `http://rustfs:9000`: since 0.8 the UC connector (Delta, per-bucket S3A
+settings) and Iceberg / PyIceberg (per-table config) all use the vended
+endpoint over `S3_ENDPOINT_URL`. Add `127.0.0.1 rustfs` to `/etc/hosts` and keep
+RustFS on host port 9000.
+
 The Iceberg notebooks run locally too, from the `iceberg` dependency group
 (`pyspark==4.1.3` + PyIceberg). `just edit-iceberg` swaps the venv to that group
-(and `just edit` swaps it back). Against `uc=local`, also export
-`S3_ENDPOINT_URL=http://localhost:9000`:
+(and `just edit` swaps it back):
 
 ```bash
 UC_SERVER_URL=http://localhost:8080 S3_ENDPOINT_URL=http://localhost:9000 just edit-iceberg
 ```
 
+(`S3_ENDPOINT_URL` only matters against a UC that vends no endpoint.)
+
 ## Project layout
 
 ```
 Justfile                         # task runner — start here
-docker-compose.yaml              # marimo-spark + marimo-iceberg + optional unitycatalog (UC_IMAGE) + postgres + rustfs (+init) (profile local-uc)
+docker-compose.yaml              # marimo-spark + marimo-iceberg + optional unitycatalog (UC_IMAGE) + upgrade-schema + storage-init + postgres + rustfs (+init) (profile local-uc)
 Dockerfile                       # apache/spark 4.2 (digest-pinned) + requirements.lock (:2718)
 Dockerfile.iceberg               # apache/spark 4.1.3 (digest-pinned) + requirements-iceberg.lock (:2719)
 .github/workflows/local-stack.yml  # CI: check-lock, build both images, uc=local up, run both smoke notebooks
-.env.example                     # PYPI_PROXY_URL, MAVEN_PROXY_URL, SPARK/ICEBERG_VERSION, UNITY_CATALOG_VERSION, UC_* (incl. UC_IMAGE), POSTGRES_*, HOST_IVY_DIR, RUSTFS_*/S3_*
-etc/conf/server.properties       # bundled UC server template, 0.7 / 0.8-snapshot (managed Delta + Iceberg; s3:// storage-root, @S3_*@ placeholders)
-etc/conf/hibernate.properties    # local UC → Postgres JDBC (uc=local)
+.env.example                     # PYPI_PROXY_URL, MAVEN_PROXY_URL, SPARK/ICEBERG_VERSION, UNITY_CATALOG_VERSION, UC_* (incl. UC_IMAGE, UC_PORT), POSTGRES_*, HOST_IVY_DIR, RUSTFS_*/S3_*
+etc/conf/server.properties       # bundled UC 0.8 server template (managed Delta + Iceberg; s3:// storage-root, @S3_BUCKET@ placeholder; no credentials)
+etc/conf/hibernate.properties    # local UC → Postgres JDBC (uc=local; password from UC_HIBERNATE_CONNECTION_PASSWORD)
 etc/conf/*.log4j2.properties     # UC server/CLI logging (copied into the uc_conf volume by rustfs-init)
-etc/rustfs/bootstrap.sh          # rustfs-init: create bucket + mint STS creds + render server.properties (incl. UC_AUTHORIZATION)
-scripts/                         # uc=local auth tooling (mint-user-token.sh, bootstrap-users.sh, grant.sh, _uc_lib.sh) + clean-uv-lock.py
+etc/rustfs/bootstrap.sh          # rustfs-init: create bucket + render server.properties (incl. UC_AUTHORIZATION) + generate the credential encryption key
+etc/unitycatalog/start-server.sh # unitycatalog command: export UC_SERVER_CREDENTIAL_ENCRYPTION_KEY, then bin/start-uc-server
+etc/unitycatalog/storage-init.sh # storage-init: register the `rustfs` storage credential (STS) + `rustfs_warehouse` external location
+scripts/                         # uc=local auth tooling (mint-user-token.sh, bootstrap-users.sh, grant.sh, claim-unowned.sh, _uc_lib.sh) + clean-uv-lock.py
 .cursor/skills/clean-uv-lock/    # agent skill: clean uv.lock whenever it changes
 spark/ivysettings.xml            # proxy-first Ivy template (@MAVEN_PROXY_URL@)
 spark/delta-override/            # optional local delta-spark wheel from `just stage-delta` (git-ignored)
@@ -379,10 +422,10 @@ marimo-playground/
     ci-smoke.py                  # CI: create/write/count/drop a catalog-managed Delta table
     delta-new-in-4.4.0.py        # Delta 4.4.0: identity columns, SHOW PARTITIONS
     metric-views.py              # UC metric views over a catalog-managed Delta table (ecomm catalog)
-    common.py                    # shared Spark/UC/Ivy config (ivy_config, spark_config, initialize) + Delta DDL helpers
+    common.py                    # shared Spark/UC/Ivy config (ivy_config, spark_config, initialize), UC REST (uc_api, ensure_catalog) + Delta DDL helpers
     sanctuary.py                 # shared seeded pet roster + adoptions (stdlib only) used by every notebook
     iceberg/                     # served by marimo-iceberg (:2719)
-      iceberg_common.py          # IRC URI, UC REST helpers, Spark + PyIceberg catalog config
+      iceberg_common.py          # IRC URI, Spark + PyIceberg catalog config (UC REST helpers re-exported from common.py)
       unitycatalog-iceberg-spark.py  # Spark SQL: namespaces, managed/external, DML, evolution, rename
       unitycatalog-pyiceberg.py      # PyIceberg: create, append, scan, schema evolution, rename
       ci-smoke-iceberg.py        # CI: Spark create/insert -> PyIceberg read/append -> Spark count/drop
@@ -393,9 +436,12 @@ delta/scala/catalog-managed.scala
 The `marimo-spark` entrypoint serves the `marimo-playground/notebooks/` directory
 on port **2718**; `marimo-iceberg` serves the `notebooks/iceberg/` directory on
 **2719**. Notebooks are bind-mounted, so host edits appear in both
-containers. The bundled UC server listens on **8080** when `uc=local`, with
-Postgres on **5432** (metadata volume `uc_postgres_data`) and RustFS on **9000**
-(S3 API) / **9001** (console), backed by the `rustfs_data` volume.
+containers. The bundled UC server listens on **8080** when `uc=local`
+(`UC_PORT` moves the host port), with Postgres on **5432** (metadata volume
+`uc_postgres_data`) and RustFS on **9000** (S3 API) / **9001** (console), backed
+by the `rustfs_data` volume. Other UC stacks on the same machine often hold
+these ports; set `UC_PORT` / `POSTGRES_PORT` / `RUSTFS_API_PORT` /
+`RUSTFS_CONSOLE_PORT` in `.env` to run alongside them.
 
 ## CI (`.github/workflows/local-stack.yml`)
 
@@ -407,8 +453,9 @@ Maven Central (no proxies):
    (`setup-uv` `version:`) because `uv export` output can change between uv
    releases. Export the requirements files with that same uv version, and when
    bumping the pin, re-run `just lock` and commit the result.
-2. `just uc=local build`, then `just uc=local up-detached`; waits for UC (:8080),
-   `marimo-spark` (:2718) and `marimo-iceberg` (:2719).
+2. `just uc=local build`, then `just uc=local up-detached` (which returns once
+   `storage-init` has registered RustFS with UC); waits for UC (:8080),
+   `marimo-spark` (:2718) and `marimo-iceberg` (:2719). CI runs with auth off.
 3. `marimo export html` runs `notebooks/ci-smoke.py` in `marimo-spark` (prints
    `CI_NOTEBOOK_SMOKE_OK`) and `notebooks/iceberg/ci-smoke-iceberg.py` in
    `marimo-iceberg` (prints `CI_ICEBERG_SMOKE_OK`); each step greps for its marker.
@@ -450,14 +497,17 @@ write the roster idempotently (overwrite / `CREATE OR REPLACE` first), so
 reruns don't duplicate `uuid`s.
 4. Spark sessions honor `MAVEN_PROXY_URL` / `spark/ivysettings.xml`.
 
-### Native Iceberg notebooks (UC 0.7, `marimo-iceberg` on :2719)
+### Native Iceberg notebooks (UC 0.7+, `marimo-iceberg` on :2719)
 
-UC 0.7 serves an Iceberg REST catalog at
+Since 0.7, UC serves a read/write Iceberg REST catalog at
 `<UC_SERVER_URL>/api/2.1/unity-catalog/iceberg`. The client `warehouse` is the UC
 catalog name (`unity`, override with `UC_ICEBERG_CATALOG`), Iceberg namespaces are
-UC schemas, and `loadTable` vends short-lived S3 credentials per table.
-`iceberg_common.ensure_catalog()` creates the catalog through the UC REST API
-when it is missing (fresh `uc_postgres_data` volume).
+UC schemas, and `loadTable` vends short-lived S3 credentials per table (on the
+bundled 0.8 stack: a one-hour RustFS STS session narrowed to the table, with its
+expiry, a refresh endpoint and the location's endpoint / path style / region).
+`iceberg_common.ensure_catalog()` (from `common.ensure_catalog`) creates the
+catalog through the UC REST API when it is missing (fresh `uc_postgres_data`
+volume). The Delta notebooks do the same for `unity` / `ci`.
 
 - `unitycatalog-iceberg-spark.py` (`unity.iceberg_spark`): `/v1/config` handshake,
   namespace properties, partitioned managed table, append / UPDATE / DELETE /
@@ -471,27 +521,41 @@ when it is missing (fresh `uc_postgres_data` volume).
 Both are idempotent (safe to re-run) and end with a **disabled** teardown cell.
 To verify headless: `docker exec -w /opt/workspace/marimo-playground/notebooks/iceberg marimo-iceberg python3 <notebook>.py`.
 
-Upstream 0.7.0 issues the notebooks work around (remove each one once it's
-fixed upstream):
+Upstream 0.7.0 issues, and where they stand on 0.8.0 (each verified by running
+the notebooks on the bundled 0.8.0 stack):
 
-| Issue | Workaround |
+| 0.7.0 issue | 0.8.0 |
 | --- | --- |
-| `loadTable` sends `client.refresh-credentials-endpoint` without `s3.session-token-expires-at-ms` when the vended token has no expiry, so Iceberg Java fails with `Invalid S3 Credentials` | `iceberg_common` sets `client.refresh-credentials-enabled=false` when `S3_ENDPOINT_URL` is set (PyIceberg is unaffected) |
-| `loadTable` on a missing namespace returns `NoSuchNamespaceException`, not `NoSuchTableException`, so Spark metadata tables (`t.snapshots`, `t.files`, ...) don't resolve. Fixed for 0.8 ([unitycatalog#1984](https://github.com/unitycatalog/unitycatalog/pull/1984)) | Spark notebook uses `system.ancestors_of` and the `_file` / `_partition` / `_spec_id` metadata columns, and its `.snapshots` / `.manifests` cells print a note instead of failing on 0.7.0; PyIceberg's `inspect.*` works |
+| `loadTable` sent `client.refresh-credentials-endpoint` without `s3.session-token-expires-at-ms` for the playground's pre-minted token, so Iceberg Java failed with `Invalid S3 Credentials`; `iceberg_common` set `client.refresh-credentials-enabled=false` | Fixed: UC vends STS sessions with their expiry, and only advertises the refresh endpoint with a session token. The workaround is removed. |
+| `loadTable` on a missing namespace returned `NoSuchNamespaceException`, not `NoSuchTableException`, so Spark metadata tables (`t.snapshots`, `t.files`, ...) didn't resolve | Fixed ([unitycatalog#1984](https://github.com/unitycatalog/unitycatalog/pull/1984)): the `.snapshots` / `.manifests` cells return data. They still print a note instead of failing when pointed at a remote 0.7.0 UC. |
+| No custom S3 endpoint: the endpoint and path style were client-side only, and the server needed `AWS_ENDPOINT_URL_S3` + virtual-hosted bucket DNS | Fixed: the external location carries the endpoint, UC vends it, and the vended config wins in both Iceberg Java and PyIceberg. |
+| A commit update Iceberg rejects answered `500` (client can't retry) | `409` / `400` ([#2384](https://github.com/unitycatalog/unitycatalog/pull/2384)). |
+
+For a host-local run (`just edit-iceberg`), the vended endpoint
+`http://rustfs:9000` must resolve on the laptop: add `127.0.0.1 rustfs` to
+`/etc/hosts` and keep RustFS on host port 9000 (`S3_ENDPOINT_URL` can no longer
+override it).
 
 Expected noise: a `RESTMetricsReporter: Failed to report metrics` WARN in the
 container log after the CTAS + rename cell. Spark reports scan metrics for the
 pre-rename name and UC correctly returns 404. Spark `RENAME TO` takes a
 catalog-relative target (`schema.table`); cross-namespace rename is unsupported.
+With `UC_TOKEN` set, Iceberg also warns `Inferring rest.auth.type=oauth2` and
+about a missing OAuth2 server URI; the token is still sent as a bearer token.
+Spark 4.2 logs `ERROR Inbox: Ignoring error ... BlockManagerId` at session
+start; it is harmless.
 
 ## Agent conventions
 
 - Use `just` recipes; do not invent parallel Compose invocations unless a
   recipe is missing.
-- Do not commit `.env`, `spark/delta-override/*.whl`, or secrets (`UC_TOKEN`, AWS keys
-  in `server.properties`). `etc/conf/server.properties` is a **template** with
-  `@S3_*@` placeholders; the rendered copy with live creds lives only in the
-  `uc_conf` volume (never on disk) — leave the placeholders in the committed file.
+- Do not commit `.env`, `spark/delta-override/*.whl`, or secrets (`UC_TOKEN`,
+  `UC_SERVER_CREDENTIAL_ENCRYPTION_KEY`, storage keys). `etc/conf/server.properties`
+  is a **template** with an `@S3_BUCKET@` placeholder; the rendered copy lives
+  only in the `uc_conf` volume — leave the placeholder in the committed file.
+  Since 0.8 no storage credential goes into `server.properties` at all: the
+  RustFS keys are registered through the UC API (`storage-init`) and stored
+  encrypted in Postgres.
 - Do not add `--remove-orphans` to `docker compose down` from recipes — it can
   delete a UC server started by another Compose project on the shared network.
 - Delta / UC Spark coordinates live in `common.spark_config()`.

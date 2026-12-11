@@ -16,10 +16,14 @@ directory, so host edits apply to the container too.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import tempfile
+import urllib.error
+import urllib.request
 from pathlib import Path
+from typing import Any
 
 from pyspark.conf import SparkConf
 from pyspark.sql import DataFrame, SparkSession
@@ -38,9 +42,11 @@ __all__ = [
     "UNITY_CATALOG_VERSION",
     "create_table_ddl",
     "create_table_using_sql",
+    "ensure_catalog",
     "initialize",
     "ivy_config",
     "spark_config",
+    "uc_api",
     "unity_catalog_server_url",
     "unity_catalog_token",
 ]
@@ -62,9 +68,10 @@ DELTA_VERSION: str = os.environ.get("DELTA_VERSION", "4.4.0").strip()
 HADOOP_VERSION: str = os.environ.get("HADOOP_VERSION", "3.4.2").strip()
 MAVEN_PROXY_URL: str = os.environ.get("MAVEN_PROXY_URL", "").strip()
 SPARK_VERSION: str = _spark_version()
-# Blank (e.g. `UNITY_CATALOG_VERSION=` in .env, passed through by compose) means
-# the default, not an empty Maven version.
-UNITY_CATALOG_VERSION: str = os.environ.get("UNITY_CATALOG_VERSION", "").strip() or "0.6.0"
+# The unitycatalog-spark connector, matching the bundled UC 0.8.0 server. Blank
+# (e.g. `UNITY_CATALOG_VERSION=` in .env, passed through by compose) means the
+# default, not an empty Maven version.
+UNITY_CATALOG_VERSION: str = os.environ.get("UNITY_CATALOG_VERSION", "").strip() or "0.8.0"
 
 CATALOG: str = "unity"
 DEFAULT_APP_NAME: str = "DeltaCatalogManagedTables"
@@ -101,9 +108,74 @@ def unity_catalog_server_url() -> str:
 def unity_catalog_token() -> str:
     """Bearer token for auth-enabled Unity Catalog servers (set via UC_TOKEN).
 
-    Empty for the local docker/quickstart server, which runs without auth.
+    Empty while the server runs without auth (the bundled UC's default). With
+    UC_AUTHORIZATION=enable, `just uc=local token` prints an admin token and
+    `just uc=local token-for <email>` a persona token.
     """
-    return os.environ.get("UC_TOKEN", "")
+    return os.environ.get("UC_TOKEN", "").strip()
+
+
+def uc_api(
+    path: str,
+    *,
+    method: str = "GET",
+    body: dict[str, Any] | None = None,
+    base: str = "/api/2.1/unity-catalog",
+) -> dict[str, Any]:
+    """Call the UC REST API (`path` is relative to `base`) and return the JSON body.
+
+    Sends UC_TOKEN as a bearer token when one is set.
+    """
+    token = unity_catalog_token()
+    headers = {"Content-Type": "application/json"} if body is not None else {}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(
+        f"{unity_catalog_server_url()}{base}{path}",
+        data=json.dumps(body).encode() if body is not None else None,
+        headers=headers,
+        method=method,
+    )
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        payload = resp.read().decode()
+    return json.loads(payload) if payload else {}
+
+
+def _already_exists(err: urllib.error.HTTPError) -> bool:
+    """True for UC's "already exists" answers: 409, or 400 with *_ALREADY_EXISTS.
+
+    The UC REST API reports a duplicate catalog/schema/table as HTTP 400 with
+    error_code CATALOG_ALREADY_EXISTS (etc.); only its Delta API uses 409.
+    """
+    if err.code == 409:
+        return True
+    if err.code != 400:
+        return False
+    try:
+        return json.loads(err.read().decode() or "{}").get("error_code", "").endswith("ALREADY_EXISTS")
+    except ValueError:
+        return False
+
+
+def ensure_catalog(name: str = CATALOG, comment: str = "Unity Catalog playground") -> str:
+    """Create the UC catalog if it is missing (idempotent); return its name.
+
+    GETs first, so re-runs (and a token that may read but not create) don't
+    POST at all. With auth on, creating a catalog needs metastore OWNER or
+    CREATE CATALOG.
+    """
+    try:
+        uc_api(f"/catalogs/{name}")
+        return name
+    except urllib.error.HTTPError as err:
+        if err.code != 404:
+            raise
+    try:
+        uc_api("/catalogs", method="POST", body={"name": name, "comment": comment})
+    except urllib.error.HTTPError as err:
+        if not _already_exists(err):  # created concurrently
+            raise
+    return name
 
 
 def _render_ivy_settings(proxy: str, ivy_dir: str | None) -> str | None:
@@ -191,11 +263,13 @@ def spark_config(
     }
 
     # When the local stack backs Unity Catalog with the bundled RustFS object
-    # store, managed tables live on s3://…. UC vends the S3 credentials at query
-    # time, but the endpoint / path-style / plaintext-HTTP switches are
-    # client-side, so set them here from S3_ENDPOINT_URL. Leave it empty for AWS
-    # S3 or a remote UC on real S3 (this block is then skipped); `just uc=local`
-    # sets it to the in-network RustFS service automatically.
+    # store, managed tables live on s3://…. Since UC 0.8, UC vends the external
+    # location's endpoint and path style with each table's credentials, and the
+    # unitycatalog-spark connector applies them to S3A per bucket, which wins
+    # over the global settings below. These remain as a fallback for a UC that
+    # vends no endpoint (0.7, or a location registered without one). Leave
+    # S3_ENDPOINT_URL empty for AWS S3 or a remote UC on real S3 (this block is
+    # then skipped); `just uc=local` sets it to the in-network RustFS service.
     s3_endpoint = os.environ.get("S3_ENDPOINT_URL", "").strip()
     if s3_endpoint:
         config["spark.hadoop.fs.s3a.endpoint"] = s3_endpoint
