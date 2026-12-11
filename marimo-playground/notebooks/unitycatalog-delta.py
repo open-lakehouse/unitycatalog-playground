@@ -11,8 +11,20 @@ def _(mo):
     Before we can begin, we'll need to get Unity Catalog up and running.
 
     ## Using Docker
-    1. Install `docker` and then run `docker-compose up` - this will configure UC and turn on `server.managed-table.enabled=true` in the server.properties of the Unity Catalog server which allows this new functionality to work.
+    1. Install `docker` and [`just`](https://github.com/casey/just), then run `just uc=local start`. This starts the bundled **Unity Catalog 0.8.0** server (managed tables are on by default, `server.managed-table.enabled=true`), its Postgres metadata store, and the **RustFS** object store that holds the table data, then prints this notebook's URL.
     > Note: [colima](https://github.com/abiosoft/colima) is a lightweight container runtime that is docker compatible. It's also Open Source.
+
+    ### How the data gets to RustFS (new in UC 0.8)
+    UC 0.8 can reach S3-compatible storage itself. On startup, `storage-init` registers RustFS's keys as an `s3_compatible_access_key` **storage credential** (with a role ARN and RustFS's STS endpoint) and the bucket as an **external location** on `http://rustfs:9000`. Every time Spark opens a table, UC calls STS `AssumeRole` on RustFS and vends a **one-hour session narrowed to that table's path**, with the endpoint and path style. The `unitycatalog-spark` 0.8.0 connector applies all of it to Hadoop S3A per table and renews the session before it expires.
+
+    | | UC 0.7.0 | UC 0.8.0 |
+    | --- | --- | --- |
+    | Credentials Spark receives | one 12-hour STS token for the whole bucket, minted into `server.properties` at startup | a fresh one-hour session per table, minted by UC |
+    | When it expires | reads/writes fail with `403`, until `just uc=local rotate-creds` | renewed automatically; nothing to rotate |
+    | S3 endpoint | client-side only (`S3_ENDPOINT_URL`) | vended by UC with the credentials |
+    | Database schema | Hibernate updates it at startup | Flyway: `upgrade-schema` runs `--upgrade-schema` before the server starts |
+
+    With `UC_AUTHORIZATION=enable`, set `UC_TOKEN` (`just uc=local token`) before running this notebook; see `docs/uc/authentication.md`.
 
     ---
     """)
@@ -63,8 +75,12 @@ def _(mo):
 def _(mo):
     mo.md(r"""
     > Note: You can check for available catalogs by hitting http://localhost:8080/api/2.1/unity-catalog/catalogs
+    > (use your `UC_PORT` if you moved UC off 8080).
 
-    If the named catalog **unity** doesn't exist. Please execute the following API call.
+    The next cell creates the **unity** catalog if it doesn't exist yet, with
+    `common.ensure_catalog`: it `GET`s the catalog first, so re-runs are no-ops,
+    and sends `UC_TOKEN` as a bearer token when authorization is enabled. The
+    same call by hand (add `-H "Authorization: Bearer $UC_TOKEN"` with auth on):
 
     ~~~bash
     curl -X POST "http://localhost:8080/api/2.1/unity-catalog/catalogs" \
@@ -74,13 +90,17 @@ def _(mo):
         "comment": "example catalog for uc playground"
       }'
     ~~~
+
+    With auth on, creating a catalog needs metastore `OWNER` (the admin token)
+    or `CREATE CATALOG`.
     """)
     return
 
 
 @app.cell
-def _(catalog, spark: "SparkSession"):
-    # pin the session catalog to 'unity'
+def _(catalog, common, spark: "SparkSession"):
+    # create 'unity' if it's missing (idempotent), then pin the session catalog to it
+    common.ensure_catalog(catalog, comment="example catalog for uc playground")
     spark.catalog.setCurrentCatalog(catalog)
     return
 
@@ -235,12 +255,13 @@ def _(spark: "SparkSession"):
 def _(mo):
     mo.md(r"""
     ## Use Unity Catalog API to view the Delta Commits
-    > Note: This requires downloading the unitycatalog sources and installing `jq` : `brew install jq`
-    1. Open up a `terminal` session and `cd /path/to/unitycatalog`
-    2. Hit the REST API to view our new table:
+    > Note: The UC CLI ships in the `unitycatalog` container, and `jq` (`brew install jq`) pretty-prints the REST responses. With auth on, add `--auth_token "$(docker exec unitycatalog ./bin/uc-admin-token)"` to the CLI and `-H "Authorization: Bearer $UC_TOKEN"` to curl.
+
+    1. Open up a `terminal` session.
+    2. Ask UC for our new table:
 
     ~~~bash
-    bin/uc table get --full_name unity.sanctuary.pets --output json | jq .
+    docker exec unitycatalog bin/uc table get --full_name unity.sanctuary.pets --output json | jq .
     ~~~
 
     You should see something similar:
@@ -347,37 +368,37 @@ def _(mo):
     }
     ~~~
 
-    Using the `table_id` and `storage_location` values from the prior command, we can now view the commit detail.
+    The catalog-managed commits come from UC's **Delta REST API**, the same API the `unitycatalog-spark` connector uses: loading the table returns its metadata, the latest version, and the most recent commits UC ratified. Each commit goes through UC first, as a staged file under `_delta_log/_staged_commits/`, and is backfilled into `_delta_log/<version>.json` afterwards.
 
     ~~~bash
-    curl -X GET "http://localhost:8080/api/2.1/unity-catalog/delta/preview/commits" \
-      -H "Content-Type: application/json" \
-      -d '{"table_id":"c60bf1ab-d115-4ed9-9638-633a6896e8d4", "table_uri":"file:///Users/scott.haines/git/databricks/unitycatalog/etc/data/managed/unity/default/tables/__unitystorage/tables/c60bf1ab-d115-4ed9-9638-633a6896e8d4", "start_version":0}' \
-    | jq .
+    curl -s "http://localhost:8080/api/2.1/unity-catalog/delta/v1/catalogs/unity/schemas/sanctuary/tables/pets" \
+    | jq '{"latest-table-version", commits}'
     ~~~
 
-    running this command will result in the following response:
+    running this command will result in a response like:
 
     ~~~json
     {
+      "latest-table-version": 10,
       "commits": [
         {
           "version": 10,
           "timestamp": 1787082987129,
-          "file_name": "00000000000000000010.5751b014-04b7-489b-99c6-09c023ea23cf.json",
-          "file_size": 2312,
-          "file_modification_timestamp": 1787082987000
+          "file-name": "00000000000000000010.5751b014-04b7-489b-99c6-09c023ea23cf.json",
+          "file-size": 2312,
+          "file-modification-timestamp": 1787082987000
         }
-      ],
-      "latest_table_version": 10
+      ]
     }
     ~~~
 
-    If I want to view the files in my table, I can do so by viewing the table's `_delta_log` from the `table_uri` using the `rc` client from `rustfs`.
+    `GET .../tables/pets/credentials?operation=READ` on the same API returns what Spark uses to read the files: a short-lived RustFS session for `s3://uc-warehouse/__unitystorage/tables/<table_id>` only, plus `s3.endpoint`, `client.region` and `s3.path-style-access`.
+
+    If I want to view the files in my table, I can do so by viewing the table's `_delta_log` under its `storage_location` using the `rc` client from `rustfs`.
 
     ## Setting up the RustFS Client
     1. `brew install rustfs/tap/rc`
-    2. `rc alias set local http://localhost:9000 {user} {pwd}`
+    2. `rc alias set local http://localhost:9000 {user} {pwd}` (the RustFS root keys, `RUSTFS_ACCESS_KEY` / `RUSTFS_SECRET_KEY`; use your `RUSTFS_API_PORT` if you moved it)
 
     ~~~bash
     rc object list local/uc-warehouse/__unitystorage/tables/c60bf1ab-d115-4ed9-9638-633a6896e8d4/_delta_log

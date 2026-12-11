@@ -69,8 +69,12 @@ def _(common):
 def _(mo):
     mo.md(r"""
     > Note: You can check for available catalogs by hitting http://localhost:8080/api/2.1/unity-catalog/catalogs
+    > (use your `UC_PORT` if you moved UC off 8080).
 
-    If the named catalog **unity** doesn't exist. Please execute the following API call.
+    The next cell creates the **unity** catalog if it doesn't exist yet, with
+    `common.ensure_catalog`: it `GET`s the catalog first, so re-runs are no-ops,
+    and sends `UC_TOKEN` as a bearer token when authorization is enabled. The
+    same call by hand (add `-H "Authorization: Bearer $UC_TOKEN"` with auth on):
 
     ~~~bash
     curl -X POST "http://localhost:8080/api/2.1/unity-catalog/catalogs" \
@@ -80,13 +84,17 @@ def _(mo):
         "comment": "example catalog for uc playground"
       }'
     ~~~
+
+    With auth on, creating a catalog needs metastore `OWNER` (the admin token)
+    or `CREATE CATALOG`.
     """)
     return
 
 
 @app.cell
-def _(catalog, spark: "SparkSession"):
-    # pin the session catalog to 'unity'
+def _(catalog, common, spark: "SparkSession"):
+    # create 'unity' if it's missing (idempotent), then pin the session catalog to it
+    common.ensure_catalog(catalog, comment="example catalog for uc playground")
     spark.catalog.setCurrentCatalog(catalog)
     return
 

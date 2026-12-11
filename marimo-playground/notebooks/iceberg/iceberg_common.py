@@ -1,4 +1,4 @@
-"""Shared Spark + PyIceberg bootstrap for the UC 0.7 native Iceberg notebooks.
+"""Shared Spark + PyIceberg bootstrap for the UC native Iceberg notebooks (0.7+).
 
 Both clients talk to Unity Catalog through its Iceberg REST catalog (IRC):
 
@@ -9,7 +9,10 @@ The `GET /v1/config?warehouse=<catalog>` handshake hands the client a
 `prefix` of `catalogs/<catalog>`, so every namespace/table call lands on that
 UC catalog. Iceberg namespaces are UC schemas; Iceberg tables are UC tables with
 `data_source_format=ICEBERG`. On every `loadTable`/`createTable`, UC vends
-short-lived storage credentials (plus a refresh endpoint) in the table config.
+short-lived storage credentials in the table config: with the bundled RustFS
+(UC 0.8+), a one-hour STS session narrowed to the table's path, its expiry, a
+refresh endpoint, and the external location's `s3.endpoint` /
+`s3.path-style-access` / `client.region`.
 
     import iceberg_common as ic
 
@@ -24,11 +27,8 @@ the parent `notebooks/common.py`.
 
 from __future__ import annotations
 
-import json
 import os
 import sys
-import urllib.error
-import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -82,27 +82,8 @@ def _s3_region() -> str:
     return os.environ.get("S3_REGION", "us-east-1").strip() or "us-east-1"
 
 
-def uc_api(
-    path: str,
-    *,
-    method: str = "GET",
-    body: dict[str, Any] | None = None,
-    base: str = "/api/2.1/unity-catalog",
-) -> dict[str, Any]:
-    """Call the UC REST API (`path` is relative to `base`) and return the JSON body."""
-    token = common.unity_catalog_token()
-    headers = {"Content-Type": "application/json"} if body is not None else {}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    req = urllib.request.Request(
-        f"{common.unity_catalog_server_url()}{base}{path}",
-        data=json.dumps(body).encode() if body is not None else None,
-        headers=headers,
-        method=method,
-    )
-    with urllib.request.urlopen(req) as resp:
-        payload = resp.read().decode()
-    return json.loads(payload) if payload else {}
+# The UC REST helper lives in ../common.py (shared with the Delta notebooks).
+uc_api = common.uc_api
 
 
 def uc_table(full_name: str) -> dict[str, Any]:
@@ -118,18 +99,7 @@ def ensure_catalog(name: str = CATALOG, comment: str = "Unity Catalog playground
     The Iceberg REST catalog only serves catalogs that already exist in UC: an
     unknown `warehouse` gets a 404 from `/v1/config`, so create it up front.
     """
-    try:
-        uc_api(f"/catalogs/{name}")
-        return name
-    except urllib.error.HTTPError as err:
-        if err.code != 404:
-            raise
-    try:
-        uc_api("/catalogs", method="POST", body={"name": name, "comment": comment})
-    except urllib.error.HTTPError as err:
-        if err.code != 409:  # created concurrently
-            raise
-    return name
+    return common.ensure_catalog(name, comment)
 
 
 def iceberg_spark_config(
@@ -172,20 +142,15 @@ def iceberg_spark_config(
     if token:
         config[f"{prefix}.token"] = token
 
-    # UC vends the S3 credentials (and region) per table; the endpoint and
-    # path-style addressing are client-side, so set them for RustFS here.
-    # Catalog properties are merged under the per-table config UC returns.
+    # Since 0.8, UC vends the external location's endpoint, path-style flag and
+    # region with each table's credentials, and the per-table config UC returns
+    # takes precedence over these catalog properties. They are a fallback for a
+    # UC that vends none (0.7, or a location without an endpoint).
     endpoint = s3_endpoint()
     if endpoint:
         config[f"{prefix}.s3.endpoint"] = endpoint
         config[f"{prefix}.s3.path-style-access"] = "true"
         config[f"{prefix}.client.region"] = _s3_region()
-        # The local stack vends a static, pre-minted STS token (s3.sessionToken.0),
-        # so UC sends `client.refresh-credentials-endpoint` without
-        # `s3.session-token-expires-at-ms`. Iceberg's refreshing credentials
-        # provider rejects that ("s3.session-token-expires-at-ms not set"), so use
-        # the vended credentials as-is; `just uc=local rotate-creds` renews them.
-        config[f"{prefix}.client.refresh-credentials-enabled"] = "false"
 
     config.update(common.ivy_config())
 
@@ -230,6 +195,7 @@ def pyiceberg_properties(
         props["token"] = token
     endpoint = s3_endpoint()
     if endpoint:
+        # A fallback, as for Spark: the endpoint UC vends with each table wins.
         # PyArrow's S3 filesystem uses path-style addressing unless
         # s3.force-virtual-addressing is set, which is what RustFS needs.
         props["s3.endpoint"] = endpoint

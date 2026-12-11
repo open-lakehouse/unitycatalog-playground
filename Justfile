@@ -22,10 +22,11 @@ compose_profile := if uc == "local" { "--profile local-uc" } else if uc == "remo
 compose := "docker compose " + compose_profile
 
 # When targeting the bundled local UC, managed tables live in the in-network
-# RustFS S3 object store; point the notebooks' Spark S3A client at it. Empty for
-# remote UC (real S3 / AWS default endpoint), so `just up` is unaffected. `up`,
-# `up-detached`, and `rotate-creds` export this so it reaches the marimo-spark
-# container (a shell env var overrides any blank S3_ENDPOINT_URL in .env).
+# RustFS S3 object store; point the notebooks' S3 clients at it (the same
+# endpoint UC's external location vends). Empty for remote UC (real S3 / AWS
+# default endpoint), so `just up` is unaffected. `up`, `up-detached`, and
+# `set-auth` export this so it reaches the marimo containers (a shell env var
+# overrides any blank S3_ENDPOINT_URL in .env).
 s3_endpoint_url := if uc == "local" { "http://rustfs:9000" } else { "" }
 s3_endpoint_env := if s3_endpoint_url != "" { "S3_ENDPOINT_URL=" + s3_endpoint_url } else { "" }
 
@@ -124,9 +125,19 @@ net:
 up: init net
     {{s3_endpoint_env}} {{compose}} up
 
+# With uc=local, returns once storage-init has registered RustFS with UC.
 # Start the environment in the background (detached).
 up-detached: init net
     {{s3_endpoint_env}} {{compose}} up -d
+    @{{just_executable()}} uc={{uc}} _wait-storage
+
+# The default images are pinned by digest, but a UC_IMAGE such as a -SNAPSHOT
+# tag moves, and compose never re-pulls an image it already has. Skips the
+# locally built marimo images. Follow with `just uc=local up-detached` to
+# recreate UC on it.
+# Pull the latest images for the bundled UC stack (uc=local).
+pull: _require-local init
+    {{compose}} pull --ignore-buildable
 
 # Show running compose services.
 ps:
@@ -170,31 +181,23 @@ url service=marimo_service port="2718":
 url-iceberg: (url iceberg_service "2719")
 
 # Log in to the console with RUSTFS_ACCESS_KEY / RUSTFS_SECRET_KEY
-# (defaults: rustfsadmin / rustfsadmin).
+# (defaults: rustfsadmin / rustfsadmin). Reads the ports the running stack published.
 # Print the RustFS console + S3 API URLs (uc=local).
 rustfs-url:
-    @echo "RustFS console: http://localhost:${RUSTFS_CONSOLE_PORT:-9001}"
-    @echo "RustFS S3 API:  http://localhost:${RUSTFS_API_PORT:-9000}"
-
-# Use when managed-table reads/writes start failing with expired- or invalid-
-# credential errors. uc=local only; the STS lifetime defaults to 12h
-# (STS_DURATION_SECONDS in .env). The bucket + its data are left untouched.
-# Re-mint the RustFS STS credential UC vends to Spark, then restart UC to load it.
-rotate-creds: _reload-uc
-
-# Run once on a uc_postgres_data volume created by UC 0.6 (new volumes don't
-# need it): hbm2ddl=update never alters existing columns, so property values
-# longer than 255 chars fail until uc_properties.property_value is widened.
-# Widen uc_properties.property_value for UC 0.7 (uc=local, existing Postgres volume).
-db-upgrade:
-    {{compose}} exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "ALTER TABLE uc_properties ALTER COLUMN property_value TYPE text;"'
+    #!/usr/bin/env bash
+    set -euo pipefail
+    api="$({{compose}} port rustfs 9000 2>/dev/null | sed 's/.*://' || true)"
+    console="$({{compose}} port rustfs 9001 2>/dev/null | sed 's/.*://' || true)"
+    echo "RustFS console: http://localhost:${console:-${RUSTFS_CONSOLE_PORT:-9001}}"
+    echo "RustFS S3 API:  http://localhost:${api:-${RUSTFS_API_PORT:-9000}}"
 
 # Restart the environment (down + up detached).
 restart: down up-detached
 
 # Waits for rustfs-init to exit before the restart, so UC never starts against a
-# half-rendered server.properties.
-# Re-render the uc_conf volume (fresh STS creds + UC_AUTHORIZATION), then restart UC.
+# half-rendered server.properties. The schema, storage credential and external
+# location live in Postgres, so upgrade-schema and storage-init don't re-run.
+# Re-render the uc_conf volume (UC_AUTHORIZATION + server.properties), then restart UC.
 _reload-uc:
     {{s3_endpoint_env}} {{compose}} up -d --force-recreate --no-deps rustfs-init
     @test "$(docker wait rustfs-init)" = 0 || { echo "rustfs-init failed; see: docker logs rustfs-init" >&2; exit 1; }
@@ -209,8 +212,8 @@ _reload-uc:
 # notebook printed CI_ICEBERG_SMOKE_OK to the console. Don't grep the HTML: it
 # embeds the notebook source (which contains the marker), so it matches even
 # when the notebook fails, and --no-include-code drops print() output entirely.
-# A 403 / Forbidden from S3 usually means an expired STS credential: run
-# `just uc=local rotate-creds`, then retry.
+# A 401 from UC means auth is on and UC_TOKEN is missing or expired (see
+# docs/uc/authentication.md).
 # Run the native Iceberg smoke notebook in marimo-iceberg and check for its pass marker.
 smoke-iceberg:
     #!/usr/bin/env bash
@@ -266,10 +269,12 @@ _reload-uc-if-running:
     fi
 
 # Block until the UC REST API answers: HTTP 200 with auth off, 401 with auth on.
+# UC_SERVER overrides the URL; by default it's the host port UC published (UC_PORT).
 _wait-uc:
     #!/usr/bin/env bash
     set -euo pipefail
-    base="${UC_SERVER:-http://localhost:8080}"
+    port="$({{compose}} port unitycatalog 8080 2>/dev/null | sed 's/.*://' || true)"
+    base="${UC_SERVER:-http://localhost:${port:-${UC_PORT:-8080}}}"
     printf 'Waiting for Unity Catalog at %s ' "$base"
     for _ in $(seq 1 60); do
         code="$(curl -s -o /dev/null -m 2 -w '%{http_code}' "$base/api/2.1/unity-catalog/catalogs" || true)"
@@ -284,12 +289,26 @@ _wait-uc:
     echo "Unity Catalog did not answer within 120s. Check: just uc=local logs" >&2
     exit 1
 
+# A no-op for uc=remote. storage-init registers the RustFS storage credential
+# and external location every vend and every new table's metadata.json need.
+# Block until storage-init has registered RustFS with UC (uc=local).
+_wait-storage:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    [ "{{uc}}" = local ] || exit 0
+    if ! {{compose}} wait storage-init >/dev/null; then
+        echo "storage-init could not register RustFS with Unity Catalog. Check: docker logs unitycatalog-storage-init" >&2
+        exit 1
+    fi
+
 # Build, start the bundled UC with auth disabled (open, no tokens), and print the marimo URLs.
 demo-noauth: _require-local (_save-auth "disable") build _reload-uc-if-running up-detached _wait-uc url url-iceberg
 
 # Build, start the bundled UC with auth enabled, seed the demo personas, and print the admin token + marimo URLs.
 demo-auth: _require-local (_save-auth "enable") build _reload-uc-if-running up-detached _wait-uc bootstrap-users url url-iceberg
     @echo ""
+    @echo "Objects created earlier with auth off have no owner: just uc=local claim-unowned makes admin their owner."
+    @echo "Notebooks: set UC_TOKEN in .env to a token below (or a persona's), then just uc=local up-detached."
     @echo "Admin token (metastore OWNER, never expires). Persona tokens: just uc=local token-for <email>"
     @{{just_executable()}} token
 
@@ -306,11 +325,19 @@ set-auth: _require-local (_save-auth auth)
         exit 0
     fi
     {{just_executable()}} uc={{uc}} _reload-uc _wait-uc
+    if [ "{{auth}}" = enable ]; then
+        echo ""
+        echo "Objects created while auth was disabled have no owner, so even the admin can't read or"
+        echo "write their data now. Claim them for admin with: just uc=local claim-unowned"
+        echo "The notebooks need a token too: set UC_TOKEN in .env to \`just uc=local token\`, then"
+        echo "run \`just uc=local up-detached\` to recreate the marimo containers with it."
+    fi
 
-# Same identity as etc/conf/token.txt inside the container. UC re-signs it on
-# every start, but the signing key persists in the uc_conf volume, so old copies
-# keep working until `just down-volumes` / `just clean`.
-# Print the admin token UC self-signs at startup (metastore OWNER, no expiry).
+# Since 0.8 the server keeps no token file: bin/uc-admin-token (run inside the
+# unitycatalog container) signs a fresh one with the server's key. The key
+# persists in the uc_conf volume, so earlier copies keep working until
+# `just down-volumes` / `just clean`.
+# Print an admin token signed with UC's own key (metastore OWNER, no expiry).
 token:
     @bash -c 'source scripts/_uc_lib.sh && uc_require_container && uc_admin_token' && echo
 
@@ -323,6 +350,15 @@ token-for email:
 # Seed the demo personas (power-user, scott, jules, lisa, robert) and their grants on demo.workshop.
 bootstrap-users:
     @scripts/bootstrap-users.sh
+
+# Objects created while auth was disabled have no owner, so once auth is on even
+# the admin can't read or write their data (UC refuses to vend credentials for
+# them). UC 0.8 lets the metastore owner transfer ownership; this claims every
+# ownerless credential, external location, catalog, schema, table, volume and
+# model for admin. Idempotent. Grant others access afterwards with `grant`.
+# Make admin the owner of every object created while auth was disabled (uc=local, auth on).
+claim-unowned: _require-local
+    @scripts/claim-unowned.sh
 
 # Usage: just uc=local grant grant  -t schema -n demo.workshop -p robert@uc-demos.dev -P SELECT
 #        just uc=local grant revoke -t schema -n demo.workshop -p robert@uc-demos.dev -P SELECT
